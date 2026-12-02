@@ -8,8 +8,8 @@ from alembic import context
 from app.config import settings
 from app.db.base import Base
 
-# Import your model modules here once they exist, so autogenerate sees them:
-# import app.db.models  # noqa: F401
+# Import every models module so autogenerate sees its tables
+import app.db.models  # noqa: F401
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
