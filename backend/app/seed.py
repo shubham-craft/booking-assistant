@@ -1,8 +1,11 @@
 # Run from backend/: python -m app.seed
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
 from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
-from app.db.models import Business, Service, Staff, StaffService
+from app.db.models import Business, Customer, Service, Staff, StaffService, TimeOff, WorkingHours
 from app.db.session import SessionLocal, engine
 
 
@@ -11,6 +14,9 @@ def reset(db: Session) -> None:
     if engine.url.host not in ("localhost", "127.0.0.1"):
         raise RuntimeError(f"Refusing to reset {engine.url.host}: seed only runs on a local database.")
 
+    db.execute(delete(TimeOff))
+    db.execute(delete(WorkingHours))
+    db.execute(delete(Customer))
     db.execute(delete(StaffService))
     db.execute(delete(Service))
     db.execute(delete(Staff))
@@ -57,6 +63,74 @@ def seed(db: Session) -> None:
 
     db.add(StaffService(staff_id=bob.id, service_id=colour.id))
     db.add(StaffService(staff_id=bob.id, service_id=beard_trim.id))
+
+    owner = Customer(
+        name="Elena Owner",
+        email="elena@maplesalon.test",
+        phone="+13035550101",
+        role="owner",
+        password_hash="mock_hash_for_dev",
+    )
+    db.add(owner)
+    customer_ava = Customer(
+        name="Ava Customer",
+        email="ava@maplesalon.test",
+        password_hash="mock_hash_for_dev",
+    )
+    db.add(customer_ava)
+    customer_ben = Customer(
+        name="Ben Customer",
+        email="ben@maplesalon.test",
+        phone="+13035550102",
+        role="customer",
+        password_hash="mock_hash_for_dev",
+    )
+    db.add(customer_ben)
+
+    # --- working hours (weekday: 0 = Monday) ---
+    MON, TUE, WED, THU, FRI, SAT, SUN = range(7)
+
+    def add_hours(stylist: Staff, days: list[int], start: int, end: int) -> None:
+        for day in days:
+            db.add(WorkingHours(staff_id=stylist.id, weekday=day, start_time=time(start), end_time=time(end)))
+
+    add_hours(sam, [TUE, WED, THU, FRI, SAT], 9, 17)
+    add_hours(ana, [MON, TUE, THU], 9, 13)    # split shift: morning...
+    add_hours(ana, [MON, TUE, THU], 14, 18)   # ...and afternoon
+    add_hours(ana, [FRI], 12, 20)
+    add_hours(priya, [MON, TUE, WED, THU, FRI], 10, 18)
+    add_hours(bob, [MON, TUE, WED, THU, FRI], 9, 17)
+
+    # --- time off (real moments, so always zone-aware) ---
+    local = ZoneInfo(salon.time_zone)
+    today = datetime.now(local).date()
+    next_monday = today + timedelta(days=7 - today.weekday())  # 1 to 7 days ahead, never today
+    next_wednesday = next_monday + timedelta(days=2)
+
+    def at(day: date, hour: int) -> datetime:
+        return datetime.combine(day, time(hour), tzinfo=local)
+
+    # Inside Ana's afternoon block.
+    db.add(TimeOff(
+        staff_id=ana.id,
+        starts_at=at(next_monday, 14),
+        ends_at=at(next_monday, 16),
+        reason="Dentist",
+    ))
+    # Starts inside Priya's shift and runs past her 18:00 end.
+    db.add(TimeOff(
+        staff_id=priya.id,
+        starts_at=at(next_wednesday, 16),
+        ends_at=at(next_wednesday, 20),
+        reason="Leaving early",
+    ))
+    # Whole days: Thursday and Friday.
+    db.add(TimeOff(
+        staff_id=sam.id,
+        starts_at=at(date(2026, 12, 24), 0),
+        ends_at=at(date(2026, 12, 26), 0),
+        reason="Holiday",
+    ))
 
 
 def main() -> None:

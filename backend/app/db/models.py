@@ -1,4 +1,6 @@
-from sqlalchemy import CheckConstraint, ForeignKey, String, text
+from datetime import datetime, time
+
+from sqlalchemy import CheckConstraint, ForeignKey, Index, SmallInteger, String, func, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -49,3 +51,57 @@ class StaffService(Base):
 
     staff_id: Mapped[int] = mapped_column(ForeignKey("staff.id"), primary_key=True)
     service_id: Mapped[int] = mapped_column(ForeignKey("services.id"), primary_key=True, index=True)
+
+
+class Customer(Base):
+    __tablename__ = "customers"
+    __table_args__ = (
+        CheckConstraint("role IN ('customer', 'owner')", name="valid_role"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    # Unique case-insensitively: see the lower(email) index below the class.
+    email: Mapped[str] = mapped_column(String(100))
+    phone: Mapped[str | None] = mapped_column(String(20))
+    role: Mapped[str] = mapped_column(String(20), server_default=text("'customer'"))
+    password_hash: Mapped[str] = mapped_column()
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+# Ana@x.com and ana@x.com are the same person. Login should look up
+# lower(email) too, so it can use this index.
+Index("uq_customers_email_lower", func.lower(Customer.email), unique=True)
+
+
+class WorkingHours(Base):
+    __tablename__ = "working_hours"
+    __table_args__ = (
+        CheckConstraint("end_time > start_time", name="end_after_start"),
+        CheckConstraint("weekday BETWEEN 0 AND 6", name="valid_weekday"),
+        Index("ix_working_hours_staff_id_weekday", "staff_id", "weekday"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    staff_id: Mapped[int] = mapped_column(ForeignKey("staff.id"))
+    # Python's convention, date.weekday(): 0 = Monday ... 6 = Sunday.
+    # JavaScript's getDay() and Postgres's EXTRACT(DOW) use 0 = Sunday; convert at the edge.
+    weekday: Mapped[int] = mapped_column(
+        SmallInteger, comment="0 = Monday ... 6 = Sunday (Python date.weekday())"
+    )
+    start_time: Mapped[time] = mapped_column()
+    end_time: Mapped[time] = mapped_column()
+
+
+class TimeOff(Base):
+    __tablename__ = "time_off"
+    __table_args__ = (
+        CheckConstraint("ends_at > starts_at", name="end_after_start"),
+        Index("ix_time_off_staff_id_starts_at", "staff_id", "starts_at"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    staff_id: Mapped[int] = mapped_column(ForeignKey("staff.id"))
+    starts_at: Mapped[datetime] = mapped_column()
+    ends_at: Mapped[datetime] = mapped_column()
+    reason: Mapped[str | None] = mapped_column(String(100))
