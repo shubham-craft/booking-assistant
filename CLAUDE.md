@@ -9,7 +9,7 @@ The full plan is in docs/blueprint.md. Read it before suggesting a design, and f
 I'm building this to learn, so I write the core code myself.
 
 - Don't write code unless I ask for it. When I ask how to do something, explain the approach first.
-- The core is mine: availability, holds, the overlap check, confirm, cancel and move, the agent loop and the tool definitions. For these, give hints and review my code instead of writing it.
+- Code written with AI help is fine if I've reviewed every line before committing. Even for the core: availability, holds, the overlap check, confirm, cancel and move, the agent loop and the tool definitions. But ask me before writing any code. You can even give hints and review my code.
 - You can write boilerplate when I ask: config, Docker, migrations, CI, test fixtures, page layout. Explain each new file in a few lines.
 - When I'm stuck, give me a hint or the idea first, not the full answer.
 - When you review my code, point out bugs, race conditions, missing tests and simpler ways, and say why.
@@ -19,8 +19,25 @@ I'm building this to learn, so I write the core code myself.
 ## Project rules
 
 - Python 3.13 in .venv, FastAPI, SQLAlchemy 2.0, Alembic, PostgreSQL 17 in Docker, pytest.
-- Store every time in UTC (timestamptz). Working hours are local clock times in America/Denver, converted date by date with zoneinfo. Never use a fixed offset.
 - Time ranges are half-open: [start, end).
+- Time handling follows the rule below. Never use a fixed offset like -7.
+
+## Time zones: local at the edges, aware in the middle, UTC on disk
+
+Every time in the conversation is salon time (business.time_zone, an IANA name such as "America/Denver"). The user's own time zone is never used.
+
+| Layer | Zone |
+| --- | --- |
+| User, React, LLM | Salon local, as text with no offset, e.g. "2026-12-07T15:00". Nobody here sees UTC. |
+| Tool wrapper, on the way in | Parse with datetime.fromisoformat, then attach the zone: .replace(tzinfo=ZoneInfo(business.time_zone)). |
+| Availability and booking logic | Timezone-aware datetimes only; reject naive ones. Arithmetic (+ duration, + step) happens in UTC. |
+| Postgres | timestamptz columns, stored as UTC. working_hours is the exception: weekday + local clock times, no zone stored. |
+| Tool wrapper, on the way out | Convert with .astimezone(ZoneInfo(business.time_zone)) and send local text. |
+
+- The LLM turns words into dates ("next Monday after 3" -> "2026-12-07T15:00"). Python turns dates into moments. The LLM never does zone or DST maths.
+- The system prompt gives today's date and time in salon time, the salon's time zone, opening hours and the service list.
+- A missing end time is filled in by the wrapper (midnight at the end of that local day), not by the LLM. The wrapper caps searches at 14 local days. search_availability has a looser 15-day safety limit (MAX_WINDOW) so a direct caller can't request a year; it allows for the DST hour and the midnight end.
+- Weekday is 0 = Monday to 6 = Sunday (Python's date.weekday()).
 - Money is integer cents, never floats.
 - Identity always comes from the session, never from the request body or the model.
 - The model never confirms a booking. There is no confirm tool; only the customer's button calls confirm.
