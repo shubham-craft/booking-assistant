@@ -1,6 +1,7 @@
 from datetime import datetime, time
 
 from sqlalchemy import CheckConstraint, ForeignKey, Index, SmallInteger, String, func, text
+from sqlalchemy.dialects.postgresql import ExcludeConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -105,3 +106,35 @@ class TimeOff(Base):
     starts_at: Mapped[datetime] = mapped_column()
     ends_at: Mapped[datetime] = mapped_column()
     reason: Mapped[str | None] = mapped_column(String(100))
+
+
+class Booking(Base):
+    __tablename__ = "bookings"
+    __table_args__ = (
+        CheckConstraint("ends_at > starts_at", name="end_after_start"),
+        CheckConstraint("status <> 'held' OR hold_expires_at IS NOT NULL", name="valid_hold"),
+        CheckConstraint("status IN ('held', 'confirmed', 'expired', 'released', 'cancelled')", name="valid_status"),
+        CheckConstraint("price_cents >= 0", name="price_not_negative"),
+        Index("ix_bookings_staff_id_starts_at", "staff_id", "starts_at"),
+        Index("ix_bookings_customer_id", "customer_id"),
+        # Also created by migration ff68876472a9 (which installs btree_gist first).
+        # Declared here so it's visible in the model and so create_all() builds it.
+        ExcludeConstraint(
+            ("staff_id", "="),
+            (text("tstzrange(starts_at, ends_at, '[)')"), "&&"),
+            name="no_double_booking",
+            using="gist",
+            where=text("status IN ('held', 'confirmed')"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"))
+    staff_id: Mapped[int] = mapped_column(ForeignKey("staff.id"))
+    service_id: Mapped[int] = mapped_column(ForeignKey("services.id"))
+    starts_at: Mapped[datetime] = mapped_column()
+    ends_at: Mapped[datetime] = mapped_column()
+    status: Mapped[str] = mapped_column(String(20))
+    hold_expires_at: Mapped[datetime | None] = mapped_column()
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    price_cents: Mapped[int]

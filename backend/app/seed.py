@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
-from app.db.models import Business, Customer, Service, Staff, StaffService, TimeOff, WorkingHours
+from app.db.models import Booking, Business, Customer, Service, Staff, StaffService, TimeOff, WorkingHours
 from app.db.session import SessionLocal, engine
 
 
@@ -14,6 +14,7 @@ def reset(db: Session) -> None:
     if engine.url.host not in ("localhost", "127.0.0.1"):
         raise RuntimeError(f"Refusing to reset {engine.url.host}: seed only runs on a local database.")
 
+    db.execute(delete(Booking)) 
     db.execute(delete(TimeOff))
     db.execute(delete(WorkingHours))
     db.execute(delete(Customer))
