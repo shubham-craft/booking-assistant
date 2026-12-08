@@ -1,5 +1,5 @@
 # Run from backend/: python -m app.seed
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete
@@ -108,8 +108,8 @@ def seed(db: Session) -> None:
     next_monday = today + timedelta(days=7 - today.weekday())  # 1 to 7 days ahead, never today
     next_wednesday = next_monday + timedelta(days=2)
 
-    def at(day: date, hour: int) -> datetime:
-        return datetime.combine(day, time(hour), tzinfo=local)
+    def at(day: date, hour: int, minute: int = 0) -> datetime:
+        return datetime.combine(day, time(hour, minute), tzinfo=local)
 
     # Inside Ana's afternoon block.
     db.add(TimeOff(
@@ -132,6 +132,39 @@ def seed(db: Session) -> None:
         ends_at=at(date(2026, 12, 26), 0),
         reason="Holiday",
     ))
+
+    # --- bookings: Priya, next Tuesday, one of each case availability must handle ---
+    db.flush()  # the customers were added after the last flush, so they need ids
+    next_tuesday = next_monday + timedelta(days=1)
+    now = datetime.now(local)
+
+    def book(stylist: Staff, customer: Customer, service: Service, day: date,
+             hour: int, minute: int, status: str,
+             hold_expires_at: datetime | None = None) -> None:
+        # Convert to UTC before adding the duration: our rule is arithmetic in UTC.
+        start = at(day, hour, minute).astimezone(timezone.utc)
+        db.add(Booking(
+            customer_id=customer.id,
+            staff_id=stylist.id,
+            service_id=service.id,
+            starts_at=start,
+            ends_at=start + timedelta(minutes=service.duration_minutes),
+            status=status,
+            hold_expires_at=hold_expires_at,
+            price_cents=service.price_cents,  # the price is snapshotted at booking time
+        ))
+
+    # Blocks 10:00-11:30. A haircut at 11:30 touches it, so it must still be offered.
+    book(priya, customer_ava, colour, next_tuesday, 10, 0, "confirmed")
+    # Active hold. It expires when the appointment starts, so it stays active however
+    # long after seeding you test. (A real hold lasts business.hold_minutes.)
+    book(priya, customer_ben, haircut, next_tuesday, 13, 0, "held",
+         hold_expires_at=at(next_tuesday, 13))
+    # Expired an hour before the seed ran: still says 'held', but must count as free.
+    book(priya, customer_ava, blowdry, next_tuesday, 15, 0, "held",
+         hold_expires_at=now - timedelta(hours=1))
+    # Cancelled: must never block anything.
+    book(priya, customer_ben, haircut, next_tuesday, 16, 30, "cancelled")
 
 
 def main() -> None:

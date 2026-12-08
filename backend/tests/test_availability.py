@@ -12,6 +12,7 @@ from app.availability import (
     _normalise_window,
     _to_interval,
     clip,
+    search_availability,
     slice_block,
     subtract,
 )
@@ -177,3 +178,12 @@ def test_normalise_exactly_15_days_is_allowed():
 def test_normalise_over_15_days_raises():
     with pytest.raises(ValueError, match="15 days"):
         _normalise_window(t(12), t(12) + timedelta(days=15, minutes=1))
+
+
+# --- search_availability's input checks (they run before any query) ------------
+
+def test_search_rejects_naive_now():
+    # A valid window, so the call reaches the now check; db=None proves no query ran.
+    # match: the window's error also says "timezone-aware", so match the now message itself.
+    with pytest.raises(ValueError, match="^now must be timezone-aware"):
+        search_availability(None, 1, t(12), t(18), now=datetime(2026, 12, 15, 9, 0))  # type: ignore[arg-type]

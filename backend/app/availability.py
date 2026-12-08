@@ -6,7 +6,8 @@ Rules for this whole file:
   does not. So 16:00-18:00 and 18:00-19:00 touch but do NOT overlap.
 - Working hours are clock times ("14:00") in the salon's zone.
 - Every time is converted to UTC as it enters: the window in
-  _normalise_window, working hours in _to_interval, time off in _time_off.
+  _normalise_window, working hours in _to_interval, time off in _time_off,
+  bookings in _bookings.
   After that, all arithmetic happens in UTC, which has no daylight-saving jumps.
 """
 
@@ -24,13 +25,14 @@ from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 # select() builds a SELECT statement in SQLAlchemy 2.x style.
-from sqlalchemy import select
+# and_() and or_() combine conditions inside .where() (used in _bookings).
+from sqlalchemy import and_, or_, select
 
 # Session is the type of the db object passed in (used for type hints).
 from sqlalchemy.orm import Session
 
 # The tables this file reads. Nothing here writes to the database.
-from app.db.models import Business, Service, Staff, StaffService, TimeOff, WorkingHours
+from app.db.models import Booking, Business, Service, Staff, StaffService, TimeOff, WorkingHours
 
 # Slots start on :00, :15, :30, :45.
 STEP = timedelta(minutes=15)
@@ -285,6 +287,42 @@ def _time_off(
     return grouped
 
 
+def _bookings(
+    db: Session, staff_ids: list[int], window_start: datetime, window_end: datetime, now: datetime
+) -> dict[int, list[Interval]]:
+    """Live bookings (confirmed, or held and not yet expired) that overlap the window."""
+    stmt = select(Booking).where(
+        # Only these staff. Together with starts_at, this can use the
+        # (staff_id, starts_at) index.
+        Booking.staff_id.in_(staff_ids),
+        # The same overlap test as _time_off: starts before the window
+        # ends AND ends after the window starts.
+        Booking.starts_at < window_end,
+        Booking.ends_at > window_start,
+        # Which bookings still take up the stylist's time:
+        or_(
+            # A confirmed booking always does, until it's cancelled or moved.
+            Booking.status == "confirmed",
+            # A hold does only while its clock is running. Once hold_expires_at
+            # has passed it counts as free, even if the row still says 'held'
+            # because the cleanup job hasn't marked it 'expired' yet.
+            # ">" not ">=": at the exact expiry moment the hold is already gone,
+            # matching confirm's "hold_expires_at > now()" check.
+            and_(Booking.status == "held", Booking.hold_expires_at > now),
+        ),
+        # Everything else (expired, released, cancelled) is left out, so it
+        # never blocks a slot.
+    )
+    grouped: dict[int, list[Interval]] = defaultdict(list)
+    for row in db.scalars(stmt):
+        # As in _time_off: timestamptz comes back in the connection's zone,
+        # so convert to UTC before these become edges of free blocks.
+        grouped[row.staff_id].append(
+            (row.starts_at.astimezone(timezone.utc), row.ends_at.astimezone(timezone.utc))
+        )
+    return grouped
+
+
 # ---------------------------------------------------------------------------
 # The function the API and the LLM tool will call
 # ---------------------------------------------------------------------------
@@ -296,12 +334,24 @@ def search_availability(
     window_start: datetime,
     window_end: datetime,
     staff_id: int | None = None,
+    now: datetime | None = None,
 ) -> list[Slot]:
     # Naive check, UTC conversion and 15-day safety cap, all before touching the db.
     window = _normalise_window(window_start, window_end)
     if window is None:
         return []
     window_start, window_end = window
+
+    # "now" decides which holds are still running (see _bookings).
+    # Tests pass a fixed moment; real callers leave it out and get the current time.
+    if now is None:
+        now = datetime.now(timezone.utc)
+    # A naive now would reach Postgres as a zoneless timestamp and be read in the
+    # session's zone, so the hold check would be silently off by hours. Refuse it.
+    elif now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    else:
+        now = now.astimezone(timezone.utc)  # same rule as every other input: UTC inside
 
     # Look up the service by primary key. None if the id doesn't exist.
     service = db.get(Service, service_id)
@@ -324,10 +374,10 @@ def search_availability(
     # Just the ids, for the IN (...) filters.
     staff_ids = [s.id for s in staff_list]
 
-    # Fetch everything once, for all staff together (3 queries total, not 3 per person).
+    # Fetch everything once, for all staff together (4 queries total, not 4 per person).
     hours = _working_hours(db, staff_ids)
     time_off = _time_off(db, staff_ids, window_start, window_end)
-    # Week 2: bookings = _bookings(db, staff_ids, window_start, window_end)
+    bookings = _bookings(db, staff_ids, window_start, window_end, now)
 
     # The salon-local dates the window touches. Same for every stylist (it uses
     # the salon's zone), so work it out once here, not once per person.
@@ -359,7 +409,8 @@ def search_availability(
         # Step 5: remove time off.
         free = subtract(free, time_off.get(staff.id, []))
 
-        # Step 6 (week 2): free = subtract(free, bookings.get(staff.id, []))
+        # Step 6: remove live bookings (confirmed, or held and not expired).
+        free = subtract(free, bookings.get(staff.id, []))
 
         # Step 7: slice each remaining block into start times.
         for block in free:
