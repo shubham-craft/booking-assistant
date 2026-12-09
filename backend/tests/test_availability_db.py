@@ -227,3 +227,22 @@ def test_expired_hold_still_blocks_inserts_until_marked_expired(salon):
     salon.db.flush()
     book(salon, salon.priya, salon.haircut, 13, 0, "held", hold_expires_at=NOW + timedelta(minutes=5),
          customer=salon.other_customer)
+
+
+# --- the past is never offered ---------------------------------------------------
+
+def test_slots_before_now_are_not_offered(salon):
+    # Searching all of Tuesday at 14:07 on Tuesday: the morning is gone, and
+    # 14:07 rounds up to the next mark.
+    assert priya_haircut_starts(salon, now=at(14, 7)) == marks("14:15", "17:30")
+
+
+def test_window_entirely_in_the_past_returns_nothing(salon):
+    # Searching Tuesday morning from Tuesday evening.
+    assert priya_haircut_starts(salon, now=at(19), window_start=at(10), window_end=at(12)) == []
+
+
+def test_slot_starting_exactly_now_is_offered(salon):
+    # The window becomes [now, ...), and a half-open range includes its start.
+    # place_hold accepts the same slot (test_slot_starting_exactly_now_can_be_held).
+    assert priya_haircut_starts(salon, now=at(14, 15))[0] == "14:15"

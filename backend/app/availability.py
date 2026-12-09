@@ -353,6 +353,14 @@ def search_availability(
     else:
         now = now.astimezone(timezone.utc)  # same rule as every other input: UTC inside
 
+    # Never offer times that have already passed. Both values are UTC here.
+    # Moving the window's start is enough: clip cuts earlier working hours
+    # off, and slice_block rounds the new start up to the grid (14:07 -> 14:15).
+    window_start = max(window_start, now)
+    # The whole window was in the past: nothing to offer.
+    if window_end <= window_start:
+        return []
+
     # Look up the service by primary key. None if the id doesn't exist.
     service = db.get(Service, service_id)
     # Unknown or retired service (like Perm): no slots.

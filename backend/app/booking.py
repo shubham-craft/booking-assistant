@@ -98,7 +98,9 @@ def place_hold(
     else:
         now = now.astimezone(timezone.utc)
 
-    if starts_at <= now:
+    # "< now", not "<= now": search offers a slot that starts exactly at now
+    # (its window is [now, ...)), so hold must accept the same slot.
+    if starts_at < now:
         raise SlotUnavailable("That time has already passed.")
 
     try:

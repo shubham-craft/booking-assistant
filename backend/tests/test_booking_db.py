@@ -152,6 +152,13 @@ def test_time_in_the_past_is_refused(salon):
         hold(salon, salon.ava, salon.priya, salon.haircut, 10, now=at(11))
 
 
+def test_slot_starting_exactly_now_can_be_held(salon):
+    # Search offers a slot that starts exactly at now, so hold must accept it:
+    # place_hold refuses only starts_at < now.
+    booking = hold(salon, salon.ava, salon.priya, salon.haircut, 14, 15, now=at(14, 15))
+    assert booking.starts_at == at(14, 15)
+
+
 def test_naive_start_is_refused(salon):
     with pytest.raises(ValueError, match="starts_at must be timezone-aware"):
         place_hold(salon.db, salon.ava.id, salon.priya.id, salon.haircut.id, datetime(2026, 12, 15, 10, 0), now=NOW)
