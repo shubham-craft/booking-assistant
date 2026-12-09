@@ -1,0 +1,327 @@
+"""place_hold against a real Postgres.
+
+Like test_availability_db.py, every test builds its own small salon: Priya
+does Haircut (30 min) and Colour (90 min), Sam does Haircut only, and both
+work Tuesday 2026-12-15 (Priya 10:00-18:00, Sam 9:00-17:00). `now` is always
+passed in: Monday 12:00 Denver, the day before.
+
+The last test runs two holds at the same moment from two threads. It needs
+data that other connections can see, so it commits its own salon and deletes
+it afterwards, instead of using the rolled-back `db` fixture.
+"""
+
+import threading
+from datetime import date, datetime, time, timedelta, timezone
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pytest
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session
+
+from app.availability import Slot
+from app.booking import ActiveHoldExists, SlotTaken, SlotUnavailable, place_hold
+from app.db.models import Booking, Business, Customer, Service, Staff, StaffService, TimeOff, WorkingHours
+
+DENVER = ZoneInfo("America/Denver")
+TUESDAY = date(2026, 12, 15)
+NOW = datetime(2026, 12, 14, 12, 0, tzinfo=DENVER)
+
+
+def at(hour: int, minute: int = 0) -> datetime:
+    """A Denver moment on the test Tuesday."""
+    return datetime.combine(TUESDAY, time(hour, minute), tzinfo=DENVER)
+
+
+def build_salon(db: Session) -> SimpleNamespace:
+    """Insert the test salon with `db` and return its objects (not committed)."""
+    business = Business(name="Test Salon", time_zone="America/Denver")
+    db.add(business)
+    db.flush()
+    priya = Staff(business_id=business.id, name="Priya")
+    sam = Staff(business_id=business.id, name="Sam")
+    haircut = Service(business_id=business.id, name="Haircut", duration_minutes=30, price_cents=4500)
+    colour = Service(business_id=business.id, name="Colour", duration_minutes=90, price_cents=12000)
+    ava = Customer(name="Ava", email="ava@test.example", password_hash="not-a-real-hash")
+    ben = Customer(name="Ben", email="ben@test.example", password_hash="not-a-real-hash")
+    db.add_all([priya, sam, haircut, colour, ava, ben])
+    db.flush()
+    db.add_all([
+        StaffService(staff_id=priya.id, service_id=haircut.id),
+        StaffService(staff_id=priya.id, service_id=colour.id),
+        StaffService(staff_id=sam.id, service_id=haircut.id),
+        WorkingHours(staff_id=priya.id, weekday=1, start_time=time(10), end_time=time(18)),
+        WorkingHours(staff_id=sam.id, weekday=1, start_time=time(9), end_time=time(17)),
+    ])
+    db.flush()
+    return SimpleNamespace(business=business, priya=priya, sam=sam, haircut=haircut,
+                           colour=colour, ava=ava, ben=ben)
+
+
+@pytest.fixture
+def salon(db):
+    s = build_salon(db)
+    s.db = db
+    return s
+
+
+def add_booking(salon, customer, stylist, service, hour, minute, status, hold_expires_at=None) -> Booking:
+    """Insert a booking directly, bypassing place_hold, to set up a situation."""
+    start = at(hour, minute).astimezone(timezone.utc)
+    booking = Booking(
+        customer_id=customer.id, staff_id=stylist.id, service_id=service.id,
+        starts_at=start, ends_at=start + timedelta(minutes=service.duration_minutes),
+        status=status, hold_expires_at=hold_expires_at, price_cents=service.price_cents,
+    )
+    salon.db.add(booking)
+    salon.db.flush()
+    return booking
+
+
+def hold(salon, customer, stylist, service, hour, minute=0, now=NOW) -> Booking:
+    return place_hold(salon.db, customer.id, stylist.id, service.id, at(hour, minute), now=now)
+
+
+# --- the happy path ---------------------------------------------------------------
+
+def test_hold_creates_a_held_booking_with_snapshots(salon):
+    booking = hold(salon, salon.ava, salon.priya, salon.colour, 14)
+    assert booking.status == "held"
+    assert booking.starts_at == at(14)
+    assert booking.ends_at == at(15, 30)                         # 90 minutes, stored
+    assert booking.hold_expires_at == NOW + timedelta(minutes=5)  # business.hold_minutes
+    assert booking.price_cents == 12000                           # snapshot of the price
+    assert booking.starts_at.tzinfo is not None
+
+
+# --- slots that can't be held -----------------------------------------------------
+
+@pytest.mark.parametrize(
+    "hour, minute",
+    [
+        pytest.param(9, 0, id="before Priya starts"),
+        pytest.param(17, 45, id="would end after 18:00"),
+        pytest.param(13, 7, id="not on the 15-minute grid"),
+    ],
+)
+def test_slot_outside_the_rules_is_refused(salon, hour, minute):
+    with pytest.raises(SlotUnavailable):
+        hold(salon, salon.ava, salon.priya, salon.haircut, hour, minute)
+
+
+def test_slot_overlapping_a_confirmed_booking_is_refused(salon):
+    add_booking(salon, salon.ben, salon.priya, salon.colour, 13, 0, "confirmed")  # 13:00-14:30
+    with pytest.raises(SlotUnavailable):
+        hold(salon, salon.ava, salon.priya, salon.haircut, 14, 0)
+
+
+def test_stylist_who_doesnt_offer_the_service_is_refused(salon):
+    with pytest.raises(SlotUnavailable):
+        hold(salon, salon.ava, salon.sam, salon.colour, 10)  # Sam doesn't do Colour
+
+
+def test_slot_during_time_off_is_refused(salon):
+    salon.db.add(TimeOff(staff_id=salon.priya.id, starts_at=at(13), ends_at=at(14), reason="Dentist"))
+    salon.db.flush()
+    with pytest.raises(SlotUnavailable):
+        hold(salon, salon.ava, salon.priya, salon.haircut, 13)
+
+
+def test_unknown_stylist_is_refused(salon):
+    with pytest.raises(SlotUnavailable, match="doesn't exist"):
+        place_hold(salon.db, salon.ava.id, salon.priya.id + 1000, salon.haircut.id, at(10), now=NOW)
+
+
+def test_inactive_stylist_is_refused(salon):
+    salon.priya.is_active = False
+    salon.db.flush()
+    with pytest.raises(SlotUnavailable):
+        hold(salon, salon.ava, salon.priya, salon.haircut, 10)
+
+
+def test_inactive_service_is_refused(salon):
+    salon.haircut.is_active = False
+    salon.db.flush()
+    with pytest.raises(SlotUnavailable, match="isn't offered"):
+        hold(salon, salon.ava, salon.priya, salon.haircut, 10)
+
+
+def test_time_in_the_past_is_refused(salon):
+    with pytest.raises(SlotUnavailable):
+        hold(salon, salon.ava, salon.priya, salon.haircut, 10, now=at(11))
+
+
+def test_naive_start_is_refused(salon):
+    with pytest.raises(ValueError, match="starts_at must be timezone-aware"):
+        place_hold(salon.db, salon.ava.id, salon.priya.id, salon.haircut.id, datetime(2026, 12, 15, 10, 0), now=NOW)
+
+
+# --- one live hold per customer ------------------------------------------------------
+
+def test_second_hold_for_the_same_customer_is_refused(salon):
+    first = hold(salon, salon.ava, salon.priya, salon.haircut, 10)
+    with pytest.raises(ActiveHoldExists) as caught:
+        hold(salon, salon.ava, salon.sam, salon.haircut, 15)  # different stylist, different time
+    error = caught.value
+    assert error.booking_id == first.id  # the error says which hold is in the way
+    # Step 4 fills in the times (only the index path leaves them None).
+    assert error.starts_at is not None and error.hold_expires_at is not None
+    assert error.starts_at == at(10)
+    assert error.starts_at.tzinfo is timezone.utc  # the contract: UTC
+    assert error.hold_expires_at.tzinfo is timezone.utc
+
+
+def test_customers_expired_hold_does_not_block_a_new_one(salon):
+    old = add_booking(salon, salon.ava, salon.sam, salon.haircut, 9, 0, "held",
+                      hold_expires_at=NOW - timedelta(minutes=1))
+    new = hold(salon, salon.ava, salon.priya, salon.haircut, 10)
+    assert new.status == "held"
+    salon.db.refresh(old)
+    assert old.status == "expired"  # step 3 marked it
+
+
+# --- expired holds on the slot itself ---------------------------------------------------
+
+def test_slot_with_someone_elses_expired_hold_can_be_held(salon):
+    old = add_booking(salon, salon.ben, salon.priya, salon.haircut, 13, 0, "held",
+                      hold_expires_at=NOW - timedelta(minutes=1))
+    new = hold(salon, salon.ava, salon.priya, salon.haircut, 13)  # would hit no_double_booking without step 3
+    assert new.starts_at == at(13)
+    salon.db.refresh(old)
+    assert old.status == "expired"
+
+
+def test_hold_expiring_exactly_now_counts_as_expired(salon):
+    # Step 3 marks holds with hold_expires_at <= now; _bookings treats holds as
+    # live only if hold_expires_at > now. At the exact moment they must agree.
+    old = add_booking(salon, salon.ben, salon.priya, salon.haircut, 13, 0, "held", hold_expires_at=NOW)
+    new = hold(salon, salon.ava, salon.priya, salon.haircut, 13)
+    assert new.status == "held"
+    salon.db.refresh(old)
+    assert old.status == "expired"
+
+
+def test_slot_with_someone_elses_live_hold_is_refused(salon):
+    add_booking(salon, salon.ben, salon.priya, salon.haircut, 13, 0, "held",
+                hold_expires_at=NOW + timedelta(minutes=3))
+    with pytest.raises(SlotUnavailable):
+        hold(salon, salon.ava, salon.priya, salon.haircut, 13)
+
+
+# --- the database backstop ---------------------------------------------------------
+
+def test_constraint_conflict_becomes_slot_taken(salon, monkeypatch):
+    """If a conflict ever got past the checks, the IntegrityError branch must turn
+    it into SlotTaken, not let a raw database error out. To reach that branch, the
+    availability check is replaced with one that always says the slot is free."""
+    add_booking(salon, salon.ben, salon.priya, salon.haircut, 13, 0, "confirmed")
+
+    def always_free(db, service_id, window_start, window_end, staff_id=None, now=None):
+        return [Slot(salon.priya.id, "Priya", window_start, window_end)]
+
+    monkeypatch.setattr("app.booking.search_availability", always_free)
+    with pytest.raises(SlotTaken):
+        hold(salon, salon.ava, salon.priya, salon.haircut, 13)
+
+
+# --- the race: two customers, one slot, the same moment ------------------------------------
+
+@pytest.fixture
+def committed_salon(engine):
+    """The same salon, but committed, so separate connections can see it. Deleted afterwards."""
+    with Session(engine) as db:
+        s = build_salon(db)
+        ids = SimpleNamespace(priya=s.priya.id, sam=s.sam.id, haircut=s.haircut.id, ava=s.ava.id, ben=s.ben.id)
+        db.commit()
+    yield ids
+    # Deletes every row in these tables. Safe because this is booking_test and every
+    # other test rolls its data back, so this salon is the only committed data.
+    with Session(engine) as db:  # children first, like reset() in the seed
+        for model in (Booking, WorkingHours, StaffService, Customer, Service, Staff, Business):
+            db.execute(delete(model))
+        db.commit()
+
+
+def run_at_the_same_moment(engine, attempts):
+    """Run each (name, function) in its own thread and connection, all released
+    together by a barrier. Returns {name: booking id or the exception raised}."""
+    # timeout: if one thread dies before reaching the barrier, the other gives up
+    # after 5 seconds instead of waiting forever.
+    barrier = threading.Barrier(len(attempts), timeout=5)
+    results: dict[str, object] = {}
+
+    def run(name, call):
+        with Session(engine) as db:  # each request has its own connection
+            try:
+                barrier.wait()
+                results[name] = call(db).id
+            except Exception as error:
+                results[name] = error
+
+    # daemon: a stuck thread can't stop pytest from exiting.
+    threads = [threading.Thread(target=run, args=attempt, daemon=True) for attempt in attempts]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    return results
+
+
+def clear_bookings(engine):
+    with Session(engine) as db:
+        db.execute(delete(Booking))
+        db.commit()
+
+
+def test_two_holds_at_the_same_moment_only_one_wins(engine, committed_salon):
+    """Ava and Ben ask for Priya at 13:00 at the same moment, five rounds.
+
+    Exactly one must win each round, and the loser must be stopped by the
+    availability check after waiting for the stylist lock, not by the database
+    constraint. Without the stylist lock, both checks pass and the loser is
+    only caught when its insert hits no_double_booking (SlotTaken), so this
+    test fails. (Checked by removing the lock: it fails every run.)
+    """
+    s = committed_salon
+    for round_number in range(5):
+        results = run_at_the_same_moment(engine, [
+            ("ava", lambda db: place_hold(db, s.ava, s.priya, s.haircut, at(13), now=NOW)),
+            ("ben", lambda db: place_hold(db, s.ben, s.priya, s.haircut, at(13), now=NOW)),
+        ])
+        wins = [r for r in results.values() if isinstance(r, int)]
+        losses = [r for r in results.values() if isinstance(r, SlotUnavailable)]
+        assert len(wins) == 1, (round_number, results)
+        assert len(losses) == 1, (round_number, results)
+        assert not isinstance(losses[0], SlotTaken), (round_number, results)  # the check stopped it
+
+        with Session(engine) as db:
+            assert len(db.scalars(select(Booking)).all()) == 1
+        clear_bookings(engine)
+
+
+def test_one_customer_two_stylists_at_the_same_moment(engine, committed_salon):
+    """Ava asks for Priya at 10:00 and Sam at 15:00 at the same moment, five rounds.
+
+    Different stylists, so the stylist locks don't make them wait for each other.
+    Only the customer lock does. Exactly one must succeed and the other must get
+    ActiveHoldExists. Without the customer lock, both see "no live hold" and both
+    insert. (Checked by removing it: two holds.)
+    """
+    s = committed_salon
+    for round_number in range(5):
+        results = run_at_the_same_moment(engine, [
+            ("priya", lambda db: place_hold(db, s.ava, s.priya, s.haircut, at(10), now=NOW)),
+            ("sam", lambda db: place_hold(db, s.ava, s.sam, s.haircut, at(15), now=NOW)),
+        ])
+        wins = [r for r in results.values() if isinstance(r, int)]
+        refused = [r for r in results.values() if isinstance(r, ActiveHoldExists)]
+        assert len(wins) == 1, (round_number, results)
+        assert len(refused) == 1, (round_number, results)
+        # Only step 4 (the check, under the customer lock) fills in booking_id. Once
+        # the one_active_hold_per_customer index exists, it would also stop the
+        # second hold, with booking_id None; this keeps the test proving the lock.
+        assert refused[0].booking_id is not None, (round_number, results)
+
+        with Session(engine) as db:
+            assert len(db.scalars(select(Booking)).all()) == 1
+        clear_bookings(engine)
