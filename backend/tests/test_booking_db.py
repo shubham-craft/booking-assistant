@@ -17,10 +17,11 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.availability import Slot
-from app.booking import ActiveHoldExists, SlotTaken, SlotUnavailable, place_hold
+from app.booking import ActiveHoldExists, SlotTaken, SlotUnavailable, constraint_name, place_hold
 from app.db.models import Booking, Business, Customer, Service, Staff, StaffService, TimeOff, WorkingHours
 
 DENVER = ZoneInfo("America/Denver")
@@ -222,6 +223,40 @@ def test_constraint_conflict_becomes_slot_taken(salon, monkeypatch):
     monkeypatch.setattr("app.booking.search_availability", always_free)
     with pytest.raises(SlotTaken):
         hold(salon, salon.ava, salon.priya, salon.haircut, 13)
+
+
+# --- one_active_hold_per_customer: the database rule itself -----------------------------
+
+def test_index_refuses_a_second_held_row_for_one_customer(salon):
+    add_booking(salon, salon.ava, salon.priya, salon.haircut, 10, 0, "held",
+                hold_expires_at=NOW + timedelta(minutes=5))
+    with pytest.raises(IntegrityError) as caught:
+        # A savepoint: the failed insert rolls back only to here.
+        with salon.db.begin_nested():
+            add_booking(salon, salon.ava, salon.sam, salon.haircut, 15, 0, "held",
+                        hold_expires_at=NOW + timedelta(minutes=5))
+    assert constraint_name(caught.value) == "one_active_hold_per_customer"
+
+
+def test_index_ignores_rows_that_are_not_held(salon):
+    # Partial index: only 'held' rows count, so these can sit beside one hold.
+    add_booking(salon, salon.ava, salon.priya, salon.haircut, 10, 0, "held",
+                hold_expires_at=NOW + timedelta(minutes=5))
+    add_booking(salon, salon.ava, salon.priya, salon.haircut, 11, 0, "confirmed")
+    add_booking(salon, salon.ava, salon.sam, salon.haircut, 15, 0, "expired")
+
+
+def test_index_conflict_becomes_active_hold_exists(salon, monkeypatch):
+    """If a second hold ever got past step 4, the IntegrityError branch must turn
+    the index's refusal into ActiveHoldExists. To reach it, step 4's lookup is
+    replaced with one that finds nothing."""
+    add_booking(salon, salon.ava, salon.sam, salon.haircut, 15, 0, "held",
+                hold_expires_at=NOW + timedelta(minutes=5))
+    monkeypatch.setattr("app.booking._live_hold", lambda db, customer_id: None)
+
+    with pytest.raises(ActiveHoldExists) as caught:
+        hold(salon, salon.ava, salon.priya, salon.haircut, 10)
+    assert caught.value.booking_id is None  # the index path has no row to report
 
 
 # --- the race: two customers, one slot, the same moment ------------------------------------

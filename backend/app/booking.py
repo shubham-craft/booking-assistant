@@ -13,7 +13,7 @@ Two rules make holds safe when requests arrive at the same moment:
   booking rows, such as the future expiry cleanup job, could still deadlock
   with a hold; Postgres would cancel one. The job should use SKIP LOCKED.)
 - Database backstops. no_double_booking (no overlapping live bookings per
-  stylist) and, once its migration exists, one_active_hold_per_customer.
+  stylist) and one_active_hold_per_customer (at most one held row each).
   If a request ever gets past the checks below, the database still refuses.
 
 Every time is converted to UTC as it enters, like availability.py.
@@ -59,6 +59,22 @@ class ActiveHoldExists(Exception):
         self.starts_at = starts_at
         self.hold_expires_at = hold_expires_at
         super().__init__("Customer already has an active hold.")
+
+
+def constraint_name(error: IntegrityError) -> str | None:
+    """The name of the database rule that refused a write, as Postgres reports it
+    (for example "no_double_booking"), or None if the error doesn't say."""
+    # error.orig is psycopg's own error; .diag.constraint_name is Postgres's report.
+    # getattr(..., None) at each step returns None instead of crashing if a level is missing.
+    return getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+
+
+def _live_hold(db: Session, customer_id: int) -> Booking | None:
+    """The customer's held booking, if any. Call after expired holds are marked
+    'expired' (step 3 of place_hold): then any row still 'held' is live."""
+    return db.scalars(
+        select(Booking).where(Booking.customer_id == customer_id, Booking.status == "held")
+    ).first()
 
 
 def place_hold(
@@ -110,10 +126,7 @@ def place_hold(
         )
 
         # --- 4. One live hold per customer. ---------------------------------------
-        # After step 3, any 'held' row for this customer is live.
-        existing = db.scalars(
-            select(Booking).where(Booking.customer_id == customer_id, Booking.status == "held")
-        ).first()
+        existing = _live_hold(db, customer_id)
         if existing is not None:
             # A held row always has an expiry: ck_bookings_valid_hold guarantees it.
             # The type checker can't know that, so say it here.
@@ -165,7 +178,7 @@ def place_hold(
     except IntegrityError as error:
         db.rollback()
         # A database rule caught something the checks above missed.
-        constraint = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+        constraint = constraint_name(error)
         if constraint == "no_double_booking":
             raise SlotTaken("That slot was just taken.") from error
         if constraint == "one_active_hold_per_customer":

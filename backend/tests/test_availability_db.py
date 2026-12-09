@@ -14,6 +14,7 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from app.availability import search_availability
+from app.booking import constraint_name
 from app.db.models import Booking, Business, Customer, Service, Staff, StaffService, WorkingHours
 
 DENVER = ZoneInfo("America/Denver")
@@ -51,7 +52,8 @@ def salon(db):
     haircut = Service(business_id=business.id, name="Haircut", duration_minutes=30, price_cents=4500)
     colour = Service(business_id=business.id, name="Colour", duration_minutes=90, price_cents=12000)
     customer = Customer(name="Ava", email="ava@test.example", password_hash="not-a-real-hash")
-    db.add_all([priya, sam, haircut, colour, customer])
+    other_customer = Customer(name="Ben", email="ben@test.example", password_hash="not-a-real-hash")
+    db.add_all([priya, sam, haircut, colour, customer, other_customer])
     db.flush()
 
     db.add_all([
@@ -62,14 +64,16 @@ def salon(db):
         WorkingHours(staff_id=sam.id, weekday=1, start_time=time(9), end_time=time(17)),
     ])
     db.flush()
-    return SimpleNamespace(db=db, priya=priya, sam=sam, haircut=haircut, colour=colour, customer=customer)
+    return SimpleNamespace(db=db, priya=priya, sam=sam, haircut=haircut, colour=colour,
+                           customer=customer, other_customer=other_customer)
 
 
-def book(salon, stylist, service, hour, minute, status, hold_expires_at=None) -> Booking:
-    """Insert one booking on Tuesday, with ends_at worked out in UTC like the real code."""
+def book(salon, stylist, service, hour, minute, status, hold_expires_at=None, customer=None) -> Booking:
+    """Insert one booking on Tuesday, with ends_at worked out in UTC like the real code.
+    Booked for Ava unless another customer is given."""
     start = at(hour, minute).astimezone(timezone.utc)
     booking = Booking(
-        customer_id=salon.customer.id,
+        customer_id=(customer or salon.customer).id,
         staff_id=stylist.id,
         service_id=service.id,
         starts_at=start,
@@ -155,7 +159,10 @@ def test_hold_counts_until_the_moment_it_expires(salon):
 def test_all_four_cases_together_give_22_slots(salon):
     book(salon, salon.priya, salon.colour, 10, 0, "confirmed")
     book(salon, salon.priya, salon.haircut, 13, 0, "held", hold_expires_at=NOW + timedelta(minutes=5))
-    book(salon, salon.priya, salon.haircut, 15, 0, "held", hold_expires_at=NOW - timedelta(hours=1))
+    # Ben's, not Ava's: one_active_hold_per_customer allows one 'held' row per customer,
+    # even an expired one (place_hold marks a customer's expired holds before adding a new one).
+    book(salon, salon.priya, salon.haircut, 15, 0, "held", hold_expires_at=NOW - timedelta(hours=1),
+         customer=salon.other_customer)
     book(salon, salon.priya, salon.haircut, 16, 30, "cancelled")
 
     starts = priya_haircut_starts(salon)
@@ -182,10 +189,13 @@ def test_slots_are_utc_and_last_the_whole_service(salon):
 
 def test_constraint_rejects_overlapping_live_bookings(salon):
     book(salon, salon.priya, salon.haircut, 13, 0, "held", hold_expires_at=NOW + timedelta(minutes=5))
-    with pytest.raises(IntegrityError):
+    with pytest.raises(IntegrityError) as caught:
         # A savepoint: the failed insert rolls back only to here, not the whole test.
         with salon.db.begin_nested():
-            book(salon, salon.priya, salon.haircut, 13, 15, "held", hold_expires_at=NOW + timedelta(minutes=5))
+            # Ben's hold, so only the overlap rule can fire (not one-hold-per-customer).
+            book(salon, salon.priya, salon.haircut, 13, 15, "held", hold_expires_at=NOW + timedelta(minutes=5),
+                 customer=salon.other_customer)
+    assert constraint_name(caught.value) == "no_double_booking"
 
 
 def test_constraint_allows_overlap_with_a_cancelled_booking(salon):
@@ -204,12 +214,16 @@ def test_expired_hold_still_blocks_inserts_until_marked_expired(salon):
     assert "13:00" in priya_haircut_starts(salon)
 
     # ...but the constraint only reads the status, so a new hold over it is refused.
-    with pytest.raises(IntegrityError):
+    # (Ben's hold, so the refusal can only come from no_double_booking.)
+    with pytest.raises(IntegrityError) as caught:
         with salon.db.begin_nested():
-            book(salon, salon.priya, salon.haircut, 13, 0, "held", hold_expires_at=NOW + timedelta(minutes=5))
+            book(salon, salon.priya, salon.haircut, 13, 0, "held", hold_expires_at=NOW + timedelta(minutes=5),
+                 customer=salon.other_customer)
+    assert constraint_name(caught.value) == "no_double_booking"
 
     # This is why place_hold must mark the stylist's expired holds first. Once it does,
     # the same insert goes through.
     old.status = "expired"
     salon.db.flush()
-    book(salon, salon.priya, salon.haircut, 13, 0, "held", hold_expires_at=NOW + timedelta(minutes=5))
+    book(salon, salon.priya, salon.haircut, 13, 0, "held", hold_expires_at=NOW + timedelta(minutes=5),
+         customer=salon.other_customer)

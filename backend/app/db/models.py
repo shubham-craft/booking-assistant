@@ -117,6 +117,14 @@ class Booking(Base):
         CheckConstraint("price_cents >= 0", name="price_not_negative"),
         Index("ix_bookings_staff_id_starts_at", "staff_id", "starts_at"),
         Index("ix_bookings_customer_id", "customer_id"),
+        # At most one held row per customer: the database backstop for the
+        # one-live-hold rule in place_hold. Partial, so only 'held' rows count.
+        Index(
+            "one_active_hold_per_customer",
+            "customer_id",
+            unique=True,
+            postgresql_where=text("status = 'held'"),
+        ),
         # Also created by migration ff68876472a9 (which installs btree_gist first).
         # Declared here so it's visible in the model and so create_all() builds it.
         ExcludeConstraint(
