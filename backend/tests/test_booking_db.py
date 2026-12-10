@@ -1,13 +1,14 @@
-"""place_hold against a real Postgres.
+"""Booking writes against a real Postgres: place_hold, confirm_booking,
+cancel_booking and release_hold.
 
 Like test_availability_db.py, every test builds its own small salon: Priya
 does Haircut (30 min) and Colour (90 min), Sam does Haircut only, and both
 work Tuesday 2026-12-15 (Priya 10:00-18:00, Sam 9:00-17:00). `now` is always
 passed in: Monday 12:00 Denver, the day before.
 
-The last test runs two holds at the same moment from two threads. It needs
-data that other connections can see, so it commits its own salon and deletes
-it afterwards, instead of using the rolled-back `db` fixture.
+The race tests at the end run two requests at the same moment from two
+threads. They need data that other connections can see, so they commit their
+own salon and delete it afterwards, instead of using the rolled-back `db` fixture.
 """
 
 import threading
@@ -21,7 +22,20 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.availability import Slot
-from app.booking import ActiveHoldExists, SlotTaken, SlotUnavailable, constraint_name, place_hold
+from app.booking import (
+    ActiveHoldExists,
+    BookingNotChangeable,
+    BookingNotFound,
+    HoldExpired,
+    SlotTaken,
+    SlotUnavailable,
+    TooLateToCancel,
+    cancel_booking,
+    confirm_booking,
+    constraint_name,
+    place_hold,
+    release_hold,
+)
 from app.db.models import Booking, Business, Customer, Service, Staff, StaffService, TimeOff, WorkingHours
 
 DENVER = ZoneInfo("America/Denver")
@@ -62,6 +76,10 @@ def build_salon(db: Session) -> SimpleNamespace:
 @pytest.fixture
 def salon(db):
     s = build_salon(db)
+    # Commit the setup, like real data. When a function under test refuses, it rolls
+    # back; without this commit that rollback would also remove the salon. (It only
+    # commits a savepoint; the db fixture still rolls everything back afterwards.)
+    db.commit()
     s.db = db
     return s
 
@@ -75,7 +93,7 @@ def add_booking(salon, customer, stylist, service, hour, minute, status, hold_ex
         status=status, hold_expires_at=hold_expires_at, price_cents=service.price_cents,
     )
     salon.db.add(booking)
-    salon.db.flush()
+    salon.db.commit()  # committed like the salon itself: see the salon fixture
     return booking
 
 
@@ -216,6 +234,194 @@ def test_slot_with_someone_elses_live_hold_is_refused(salon):
         hold(salon, salon.ava, salon.priya, salon.haircut, 13)
 
 
+# --- confirm_booking ----------------------------------------------------------------
+# NOW is Monday 12:00 and every hold made with it expires at 12:05.
+
+def test_confirm_turns_a_live_hold_into_a_booking(salon):
+    held = hold(salon, salon.ava, salon.priya, salon.haircut, 13)
+    booking = confirm_booking(salon.db, salon.ava.id, held.id, now=NOW + timedelta(minutes=2))
+    assert booking.status == "confirmed"
+    assert booking.hold_expires_at is not None  # kept as history
+
+
+def test_confirm_twice_is_fine(salon):
+    held = hold(salon, salon.ava, salon.priya, salon.haircut, 13)
+    confirm_booking(salon.db, salon.ava.id, held.id, now=NOW)
+    again = confirm_booking(salon.db, salon.ava.id, held.id, now=NOW)  # a double-click
+    assert again.status == "confirmed"
+
+
+def test_confirm_double_click_across_expiry_is_fine(salon):
+    # First click at 12:02 confirms. The second arrives at 12:06, after the hold would
+    # have expired: it must report success (already confirmed), not HoldExpired.
+    held = hold(salon, salon.ava, salon.priya, salon.haircut, 13)
+    confirm_booking(salon.db, salon.ava.id, held.id, now=NOW + timedelta(minutes=2))
+    again = confirm_booking(salon.db, salon.ava.id, held.id, now=NOW + timedelta(minutes=6))
+    assert again.status == "confirmed"
+
+
+def test_confirm_after_the_hold_expired_is_refused(salon):
+    held = hold(salon, salon.ava, salon.priya, salon.haircut, 13)
+    with pytest.raises(HoldExpired):
+        confirm_booking(salon.db, salon.ava.id, held.id, now=NOW + timedelta(minutes=6))
+
+
+def test_confirm_at_the_exact_expiry_moment_is_refused(salon):
+    # Live means hold_expires_at > now, so at 12:05:00 exactly the hold is gone.
+    held = hold(salon, salon.ava, salon.priya, salon.haircut, 13)
+    with pytest.raises(HoldExpired):
+        confirm_booking(salon.db, salon.ava.id, held.id, now=NOW + timedelta(minutes=5))
+
+
+def test_confirm_a_hold_already_marked_expired_is_refused(salon):
+    old = add_booking(salon, salon.ava, salon.priya, salon.haircut, 13, 0, "expired",
+                      hold_expires_at=NOW - timedelta(minutes=1))
+    with pytest.raises(HoldExpired):
+        confirm_booking(salon.db, salon.ava.id, old.id, now=NOW)
+
+
+def test_confirm_someone_elses_hold_is_not_found(salon):
+    held = hold(salon, salon.ben, salon.priya, salon.haircut, 13)
+    with pytest.raises(BookingNotFound):
+        confirm_booking(salon.db, salon.ava.id, held.id, now=NOW)
+    salon.db.refresh(held)
+    assert held.status == "held"  # untouched
+
+
+def test_confirm_an_unknown_booking_is_not_found(salon):
+    with pytest.raises(BookingNotFound):
+        confirm_booking(salon.db, salon.ava.id, 999_999, now=NOW)
+
+
+def test_confirm_a_released_hold_is_refused(salon):
+    released = add_booking(salon, salon.ava, salon.priya, salon.haircut, 13, 0, "released",
+                           hold_expires_at=NOW + timedelta(minutes=5))
+    with pytest.raises(BookingNotChangeable) as caught:
+        confirm_booking(salon.db, salon.ava.id, released.id, now=NOW)
+    assert caught.value.status == "released"
+
+
+def test_after_confirming_the_customer_can_hold_again(salon):
+    # The hold is no longer 'held', so one_active_hold_per_customer lets Ava hold another.
+    held = hold(salon, salon.ava, salon.priya, salon.haircut, 13)
+    confirm_booking(salon.db, salon.ava.id, held.id, now=NOW)
+    another = hold(salon, salon.ava, salon.sam, salon.haircut, 15)
+    assert another.status == "held"
+
+
+# --- cancel_booking --------------------------------------------------------------------
+# The cutoff is 24 hours. NOW is Monday 12:00, so Tuesday 12:00 is exactly at the cutoff.
+
+def test_cancel_frees_the_slot(salon):
+    booking = add_booking(salon, salon.ava, salon.priya, salon.haircut, 13, 0, "confirmed")  # 25 h away
+    cancelled = cancel_booking(salon.db, salon.ava.id, booking.id, now=NOW)
+    assert cancelled.status == "cancelled"
+    # Someone else can now hold the same slot straight away.
+    assert hold(salon, salon.ben, salon.priya, salon.haircut, 13).status == "held"
+
+
+def test_cancel_inside_the_cutoff_is_refused(salon):
+    booking = add_booking(salon, salon.ava, salon.priya, salon.haircut, 10, 0, "confirmed")  # 22 h away
+    with pytest.raises(TooLateToCancel) as caught:
+        cancel_booking(salon.db, salon.ava.id, booking.id, now=NOW)
+    assert caught.value.cutoff_hours == 24
+    salon.db.refresh(booking)
+    assert booking.status == "confirmed"  # untouched
+
+
+@pytest.mark.parametrize(
+    "hour, minute, allowed",
+    [
+        pytest.param(12, 15, True, id="24h15m ahead: allowed"),
+        pytest.param(12, 0, False, id="exactly 24h ahead: too late"),
+    ],
+)
+def test_cancel_cutoff_boundary(salon, hour, minute, allowed):
+    booking = add_booking(salon, salon.ava, salon.priya, salon.haircut, hour, minute, "confirmed")
+    if allowed:
+        assert cancel_booking(salon.db, salon.ava.id, booking.id, now=NOW).status == "cancelled"
+    else:
+        with pytest.raises(TooLateToCancel):
+            cancel_booking(salon.db, salon.ava.id, booking.id, now=NOW)
+
+
+def test_cancel_twice_is_fine(salon):
+    booking = add_booking(salon, salon.ava, salon.priya, salon.haircut, 13, 0, "confirmed")
+    cancel_booking(salon.db, salon.ava.id, booking.id, now=NOW)
+    assert cancel_booking(salon.db, salon.ava.id, booking.id, now=NOW).status == "cancelled"
+
+
+@pytest.mark.parametrize("status", ["held", "expired", "released"])
+def test_cancel_only_works_on_confirmed_bookings(salon, status):
+    # A hold is given up with release_hold; expired and released rows are already gone.
+    row = add_booking(salon, salon.ava, salon.priya, salon.haircut, 13, 0, status,
+                      hold_expires_at=NOW + timedelta(minutes=5))
+    with pytest.raises(BookingNotChangeable) as caught:
+        cancel_booking(salon.db, salon.ava.id, row.id, now=NOW)
+    assert caught.value.status == status
+
+
+def test_cancel_someone_elses_booking_is_not_found(salon):
+    booking = add_booking(salon, salon.ben, salon.priya, salon.haircut, 13, 0, "confirmed")
+    with pytest.raises(BookingNotFound):
+        cancel_booking(salon.db, salon.ava.id, booking.id, now=NOW)
+
+
+# --- release_hold ----------------------------------------------------------------------
+
+def test_release_frees_the_slot_and_the_customer(salon):
+    held = hold(salon, salon.ava, salon.priya, salon.haircut, 13)
+    assert release_hold(salon.db, salon.ava.id, held.id).status == "released"
+    # Ava can hold something else, and Ben can take 13:00.
+    assert hold(salon, salon.ava, salon.sam, salon.haircut, 15).status == "held"
+    assert hold(salon, salon.ben, salon.priya, salon.haircut, 13).status == "held"
+
+
+@pytest.mark.parametrize(
+    "status, expected",
+    [
+        pytest.param("held", "released", id="expired by time, still says held"),
+        pytest.param("expired", "expired", id="already marked expired"),
+    ],
+)
+def test_release_an_expired_hold_is_fine(salon, status, expected):
+    old = add_booking(salon, salon.ava, salon.priya, salon.haircut, 13, 0, status,
+                      hold_expires_at=NOW - timedelta(minutes=1))
+    assert release_hold(salon.db, salon.ava.id, old.id).status == expected
+
+
+def test_release_twice_is_fine(salon):
+    held = hold(salon, salon.ava, salon.priya, salon.haircut, 13)
+    release_hold(salon.db, salon.ava.id, held.id)
+    assert release_hold(salon.db, salon.ava.id, held.id).status == "released"
+
+
+def test_release_a_confirmed_booking_is_refused(salon):
+    booking = add_booking(salon, salon.ava, salon.priya, salon.haircut, 13, 0, "confirmed")
+    with pytest.raises(BookingNotChangeable):
+        release_hold(salon.db, salon.ava.id, booking.id)
+
+
+def test_release_someone_elses_hold_is_not_found(salon):
+    held = hold(salon, salon.ben, salon.priya, salon.haircut, 13)
+    with pytest.raises(BookingNotFound):
+        release_hold(salon.db, salon.ava.id, held.id)
+
+
+# --- the shared clock -------------------------------------------------------------------
+
+@pytest.mark.parametrize("action", ["place_hold", "confirm_booking", "cancel_booking"])
+def test_naive_now_is_refused(salon, action):
+    naive = datetime(2026, 12, 14, 12, 0)
+    calls = {
+        "place_hold": lambda: place_hold(salon.db, salon.ava.id, salon.priya.id, salon.haircut.id, at(13), now=naive),
+        "confirm_booking": lambda: confirm_booking(salon.db, salon.ava.id, 1, now=naive),
+        "cancel_booking": lambda: cancel_booking(salon.db, salon.ava.id, 1, now=naive),
+    }
+    with pytest.raises(ValueError, match="now must be timezone-aware"):
+        calls[action]()
+
+
 # --- the database backstop ---------------------------------------------------------
 
 def test_constraint_conflict_becomes_slot_taken(salon, monkeypatch):
@@ -266,7 +472,7 @@ def test_index_conflict_becomes_active_hold_exists(salon, monkeypatch):
     assert caught.value.booking_id is None  # the index path has no row to report
 
 
-# --- the race: two customers, one slot, the same moment ------------------------------------
+# --- races: requests at the same moment ------------------------------------
 
 @pytest.fixture
 def committed_salon(engine):

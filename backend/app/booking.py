@@ -1,10 +1,13 @@
-"""Holding a slot: the first write in the booking flow.
+"""Booking writes: holding a slot, then confirming, cancelling or releasing it.
 
 place_hold is the domain function; the LLM's hold_slot tool calls it.
 
 A hold reserves a slot for one customer for business.hold_minutes (5) while
-they confirm. It's a row in bookings with status 'held'. Confirming it is a
-separate step (not in this file yet).
+they confirm. It's a row in bookings with status 'held'. From there:
+  held      --confirm_booking-->  confirmed  --cancel_booking-->  cancelled
+  held      --release_hold----->  released
+  held      --time passes, then a write or the cleanup job-->  expired
+confirm_booking is called only by the customer's Confirm button, never the LLM.
 
 Two rules make holds safe when requests arrive at the same moment:
 - Locks. Each hold locks the customer's row, then the stylist's row, always
@@ -29,9 +32,16 @@ from app.availability import search_availability
 from app.db.models import Booking, Business, Customer, Service, Staff
 
 
-class SlotUnavailable(Exception):
+class BookingError(Exception):
+    """Base for every refusal in this file. Each subclass names the HTTP status the
+    API returns for it, so the API layer can map them all in one place."""
+
+    status_code: int = 409
+
+
+class SlotUnavailable(BookingError):
     """The slot can't be held: taken, outside working hours, in the past, and so on.
-    The API turns this into 409 Conflict."""
+    API: 409 Conflict."""
 
 
 class SlotTaken(SlotUnavailable):
@@ -40,8 +50,9 @@ class SlotTaken(SlotUnavailable):
     separate class so tests can tell which safeguard stopped a request."""
 
 
-class ActiveHoldExists(Exception):
+class ActiveHoldExists(BookingError):
     """The customer already has a live hold. They must confirm or release it first.
+    API: 409 Conflict.
 
     Carries plain values, not the ORM object: the session is rolled back (and may
     be closed) by the time anyone reads them. Times are UTC; the tool wrapper
@@ -61,12 +72,71 @@ class ActiveHoldExists(Exception):
         super().__init__("Customer already has an active hold.")
 
 
+class BookingNotFound(BookingError):
+    """No such booking, or it belongs to someone else. The same answer for both,
+    so nobody can probe other customers' booking ids. API: 404 Not Found."""
+
+    status_code = 404
+
+    def __init__(self, booking_id: int):
+        self.booking_id = booking_id
+        super().__init__(f"Booking {booking_id} not found.")
+
+
+class HoldExpired(BookingError):
+    """The hold ran out before it was confirmed; the customer must choose again.
+    API: 409 Conflict (the blueprint's choice for an expired hold)."""
+
+    def __init__(self, booking_id: int):
+        self.booking_id = booking_id
+        super().__init__(f"The hold on booking {booking_id} has expired.")
+
+
+class BookingNotChangeable(BookingError):
+    """The booking is in a status this action can't start from, such as
+    confirming a cancelled booking. API: 409 Conflict."""
+
+    def __init__(self, booking_id: int, status: str):
+        self.booking_id = booking_id
+        self.status = status
+        super().__init__(f"Booking {booking_id} is {status}.")
+
+
+class TooLateToCancel(BookingError):
+    """Inside the cancellation cutoff (business.cancel_cutoff_hours before the
+    start); the customer has to contact the salon. API: 409 Conflict."""
+
+    def __init__(self, booking_id: int, cutoff_hours: int):
+        self.booking_id = booking_id
+        self.cutoff_hours = cutoff_hours
+        super().__init__(f"Booking {booking_id} can't be cancelled within {cutoff_hours} hours of its start.")
+
+
+def _utc_now(now: datetime | None) -> datetime:
+    """The injected clock, checked and in UTC: the real time if None, refused if naive."""
+    if now is None:
+        return datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    return now.astimezone(timezone.utc)
+
+
 def constraint_name(error: IntegrityError) -> str | None:
     """The name of the database rule that refused a write, as Postgres reports it
     (for example "no_double_booking"), or None if the error doesn't say."""
     # error.orig is psycopg's own error; .diag.constraint_name is Postgres's report.
     # getattr(..., None) at each step returns None instead of crashing if a level is missing.
     return getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+
+
+def _business_for(db: Session, service_id: int) -> Business:
+    """The business a service belongs to, in one query. The foreign key guarantees it."""
+    business = db.scalar(
+        select(Business).join(Service, Service.business_id == Business.id).where(Service.id == service_id)
+    )
+    if business is None:
+        raise RuntimeError(f"Service {service_id} has no business")
+    return business
 
 
 def _live_hold(db: Session, customer_id: int) -> Booking | None:
@@ -91,12 +161,7 @@ def place_hold(
         raise ValueError("starts_at must be timezone-aware")
     starts_at = starts_at.astimezone(timezone.utc)
 
-    if now is None:
-        now = datetime.now(timezone.utc)
-    elif now.tzinfo is None:
-        raise ValueError("now must be timezone-aware")
-    else:
-        now = now.astimezone(timezone.utc)
+    now = _utc_now(now)
 
     # "< now", not "<= now": search offers a slot that starts exactly at now
     # (its window is [now, ...)), so hold must accept the same slot.
@@ -157,9 +222,7 @@ def place_hold(
             raise SlotUnavailable("That slot isn't available.")
 
         # --- 6. Insert the hold. ----------------------------------------------------
-        business = db.get(Business, service.business_id)
-        if business is None:  # can't happen: the foreign key guarantees it exists
-            raise RuntimeError(f"Service {service_id} points at a missing business")
+        business = _business_for(db, service_id)
         hold = Booking(
             customer_id=customer_id,
             staff_id=staff_id,
@@ -188,4 +251,138 @@ def place_hold(
         raise
     except Exception:
         db.rollback()  # never leave a transaction (and its locks) open
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Changing an existing booking: one conditional UPDATE each.
+#
+# No explicit locks (no SELECT ... FOR UPDATE): the UPDATE's WHERE clause is the
+# check, and a single statement is atomic. The UPDATE does lock the row it
+# changes, so if two requests change the same row at once, the second waits and
+# then re-checks its WHERE against the first one's result.
+#
+# No stylist lock either, unlike place_hold. These never add or move a time
+# range: held -> confirmed keeps the row counted by no_double_booking, and the
+# other changes only stop it counting. So there's no overlap to check. (Moving a
+# booking will create a new range, so move will need the stylist lock.)
+#
+# Every function follows the same pattern: UPDATE ... RETURNING id, then load the
+# row fresh. If the UPDATE changed nothing, the fresh row explains why.
+# ---------------------------------------------------------------------------
+
+
+def _own_booking(db: Session, customer_id: int, booking_id: int) -> Booking:
+    """The customer's booking, read fresh from the database, or BookingNotFound if
+    it's missing or someone else's."""
+    # populate_existing: always query, even if the session already holds this row,
+    # so the status we explain from is the latest committed one.
+    booking = db.get(Booking, booking_id, populate_existing=True)
+    if booking is None or booking.customer_id != customer_id:
+        raise BookingNotFound(booking_id)
+    return booking
+
+
+def confirm_booking(
+    db: Session, customer_id: int, booking_id: int, now: datetime | None = None
+) -> Booking:
+    """held -> confirmed, if it's this customer's and hasn't expired. Called only by
+    the customer's Confirm button, never by the LLM. Confirming twice is fine.
+
+    Decided on purpose: a hold can be confirmed even if its appointment started a
+    few minutes ago. place_hold accepts a slot starting exactly now and holds last
+    5 minutes, so this can happen; a customer arriving just in time is still welcome.
+    """
+    now = _utc_now(now)
+    try:
+        confirmed_id = db.scalar(
+            update(Booking)
+            .where(
+                Booking.id == booking_id,
+                Booking.customer_id == customer_id,  # only your own booking
+                Booking.status == "held",            # still a hold
+                Booking.hold_expires_at > now,       # not expired: the same > as search
+            )
+            .values(status="confirmed")
+            .returning(Booking.id)  # the id if a row changed, None if none did
+        )
+        booking = _own_booking(db, customer_id, booking_id)
+        if confirmed_id is None:
+            if booking.status == "confirmed":
+                pass  # a double-click: already done, so report success
+            elif booking.status in ("held", "expired"):
+                raise HoldExpired(booking_id)
+            else:
+                raise BookingNotChangeable(booking_id, booking.status)
+        db.commit()
+        return booking
+    except Exception:
+        db.rollback()
+        raise
+
+
+def cancel_booking(
+    db: Session, customer_id: int, booking_id: int, now: datetime | None = None
+) -> Booking:
+    """confirmed -> cancelled, if it's this customer's and the start is more than
+    business.cancel_cutoff_hours away. Frees the slot at once. Cancelling twice is fine."""
+    now = _utc_now(now)
+    try:
+        # The cutoff is configuration, so reading it first is safe.
+        cutoff_hours = db.scalar(
+            select(Business.cancel_cutoff_hours)
+            .join(Service, Service.business_id == Business.id)
+            .join(Booking, Booking.service_id == Service.id)
+            .where(Booking.id == booking_id)
+        )
+        if cutoff_hours is None:  # no row found: there's no such booking
+            raise BookingNotFound(booking_id)
+
+        cancelled_id = db.scalar(
+            update(Booking)
+            .where(
+                Booking.id == booking_id,
+                Booking.customer_id == customer_id,
+                Booking.status == "confirmed",
+                Booking.starts_at > now + timedelta(hours=cutoff_hours),  # more than the cutoff away
+            )
+            .values(status="cancelled")
+            .returning(Booking.id)
+        )
+        booking = _own_booking(db, customer_id, booking_id)
+        if cancelled_id is None:
+            if booking.status == "cancelled":
+                pass  # already done
+            elif booking.status == "confirmed":
+                raise TooLateToCancel(booking_id, cutoff_hours)  # the only condition left
+            else:
+                raise BookingNotChangeable(booking_id, booking.status)
+        db.commit()
+        return booking
+    except Exception:
+        db.rollback()
+        raise
+
+
+def release_hold(db: Session, customer_id: int, booking_id: int) -> Booking:
+    """held -> released: the customer gives up a hold before confirming. Releasing a
+    hold that has already expired, or releasing twice, is fine: it's gone either way."""
+    try:
+        released_id = db.scalar(
+            update(Booking)
+            .where(
+                Booking.id == booking_id,
+                Booking.customer_id == customer_id,
+                Booking.status == "held",
+            )
+            .values(status="released")
+            .returning(Booking.id)
+        )
+        booking = _own_booking(db, customer_id, booking_id)
+        if released_id is None and booking.status not in ("released", "expired"):
+            raise BookingNotChangeable(booking_id, booking.status)
+        db.commit()
+        return booking
+    except Exception:
+        db.rollback()
         raise
