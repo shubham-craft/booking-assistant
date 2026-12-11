@@ -22,14 +22,18 @@ Two rules make holds safe when requests arrive at the same moment:
 Every time is converted to UTC as it enters, like availability.py.
 """
 
+import hashlib
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from sqlalchemy import or_, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.availability import search_availability
-from app.db.models import Booking, Business, Customer, Service, Staff
+from app.db.models import Booking, Business, Customer, IdempotencyKey, Service, Staff
 
 
 class BookingError(Exception):
@@ -72,6 +76,28 @@ class ActiveHoldExists(BookingError):
         super().__init__("Customer already has an active hold.")
 
 
+class IdempotencyKeyReused(BookingError):
+    """The same idempotency key arrived with a different request (another
+    stylist, service or time). A client bug: a new request needs a new key.
+    API: 422 Unprocessable Content."""
+
+    status_code = 422
+
+    def __init__(self, key: str):
+        self.key = key
+        super().__init__(f"Idempotency key {key!r} was already used for a different request.")
+
+
+class InvalidIdempotencyKey(BookingError):
+    """The key is empty, longer than 200 characters, or has characters other than
+    printable ASCII. Refused before any database work. API: 400 Bad Request."""
+
+    status_code = 400
+
+    def __init__(self, reason: str):
+        super().__init__(f"Invalid idempotency key: {reason}.")
+
+
 class BookingNotFound(BookingError):
     """No such booking, or it belongs to someone else. The same answer for both,
     so nobody can probe other customers' booking ids. API: 404 Not Found."""
@@ -110,6 +136,75 @@ class TooLateToCancel(BookingError):
         self.booking_id = booking_id
         self.cutoff_hours = cutoff_hours
         super().__init__(f"Booking {booking_id} can't be cancelled within {cutoff_hours} hours of its start.")
+
+
+@dataclass(frozen=True)
+class HoldResult:
+    """What place_hold returns: plain values, not the ORM row, so the same answer
+    can be stored with an idempotency key and replayed exactly. Times are UTC.
+    `replayed` is True when this is a stored answer returned for a retry."""
+
+    id: int
+    customer_id: int
+    staff_id: int
+    service_id: int
+    starts_at: datetime
+    ends_at: datetime
+    hold_expires_at: datetime
+    price_cents: int
+    status: str = "held"
+    replayed: bool = False
+
+    def to_json(self) -> dict[str, Any]:
+        """For the idempotency_keys.response column. Times as ISO strings."""
+        return {
+            "id": self.id,
+            "customer_id": self.customer_id,
+            "staff_id": self.staff_id,
+            "service_id": self.service_id,
+            "starts_at": self.starts_at.isoformat(),
+            "ends_at": self.ends_at.isoformat(),
+            "hold_expires_at": self.hold_expires_at.isoformat(),
+            "price_cents": self.price_cents,
+        }
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> "HoldResult":
+        """Rebuild a stored answer, marked as replayed."""
+        return cls(
+            id=data["id"],
+            customer_id=data["customer_id"],
+            staff_id=data["staff_id"],
+            service_id=data["service_id"],
+            starts_at=datetime.fromisoformat(data["starts_at"]),
+            ends_at=datetime.fromisoformat(data["ends_at"]),
+            hold_expires_at=datetime.fromisoformat(data["hold_expires_at"]),
+            price_cents=data["price_cents"],
+            replayed=True,
+        )
+
+
+MAX_KEY_LENGTH = 200  # matches idempotency_keys.key, String(200)
+
+
+def _check_key(key: str) -> None:
+    """Refuse keys the table can't store or that can't be a real client key."""
+    if not key:
+        raise InvalidIdempotencyKey("it is empty")
+    if len(key) > MAX_KEY_LENGTH:
+        raise InvalidIdempotencyKey(f"it is longer than {MAX_KEY_LENGTH} characters")
+    if not (key.isascii() and key.isprintable()):
+        raise InvalidIdempotencyKey("only printable ASCII characters are allowed")
+
+
+def _fingerprint(operation: str, staff_id: int, service_id: int, starts_at: datetime) -> str:
+    """A short code for "what this request asked for". Same request, same code;
+    any different operation, stylist, service or time gives a different code.
+    The operation name is included so a key reused for a different kind of request
+    (a future move with the same fields, say) can't match. starts_at must already
+    be UTC, so the same moment always gives the same text."""
+    text = f"{operation}|{staff_id}|{service_id}|{starts_at.isoformat()}"
+    return hashlib.sha256(text.encode()).hexdigest()  # 64 hex characters
 
 
 def _utc_now(now: datetime | None) -> datetime:
@@ -154,28 +249,71 @@ def place_hold(
     service_id: int,
     starts_at: datetime,
     now: datetime | None = None,  # tests pass a fixed time; normal callers leave it out
-) -> Booking:
-    """Hold one slot for one customer. Commits on success, rolls back on any error."""
+    idempotency_key: str | None = None,
+) -> HoldResult:
+    """Hold one slot for one customer. Commits on success, rolls back on any error.
+
+    With an idempotency_key, a retry of the same request returns the first
+    success instead of doing the work again (see step 1a). The API and the LLM tool
+    always pass one; leaving it out (tests, scripts) skips that step.
+    """
     # --- 1. Check the inputs. No database work yet. ---------------------------
     if starts_at.tzinfo is None:
         raise ValueError("starts_at must be timezone-aware")
     starts_at = starts_at.astimezone(timezone.utc)
 
     now = _utc_now(now)
-
-    # "< now", not "<= now": search offers a slot that starts exactly at now
-    # (its window is [now, ...)), so hold must accept the same slot.
-    if starts_at < now:
-        raise SlotUnavailable("That time has already passed.")
+    if idempotency_key is not None:
+        _check_key(idempotency_key)  # before any database work
 
     try:
+        # --- 1a. Idempotency: has this exact request been answered already? ------
+        # Comes before every other check: a retry must get its first answer back
+        # even if, say, the start time has passed since.
+        if idempotency_key is not None:
+            request_hash = _fingerprint("place_hold", staff_id, service_id, starts_at)
+            # Claim the key. If another transaction has just claimed the same
+            # (customer, key) and not finished, Postgres makes this wait for it.
+            claimed = db.scalar(
+                insert(IdempotencyKey)
+                .values(customer_id=customer_id, key=idempotency_key, request_hash=request_hash)
+                .on_conflict_do_nothing(index_elements=["customer_id", "key"])
+                .returning(IdempotencyKey.key)
+            )
+            if claimed is None:  # already there: this is a retry
+                seen = db.get(IdempotencyKey, (customer_id, idempotency_key), populate_existing=True)
+                if seen is None or seen.response is None:
+                    # Can't happen: a key is only ever committed together with its answer.
+                    raise RuntimeError(f"Idempotency key {idempotency_key!r} has no stored answer")
+                if seen.request_hash != request_hash:
+                    raise IdempotencyKeyReused(idempotency_key)
+                db.commit()  # nothing changed; just ends the transaction
+                return HoldResult.from_json(seen.response)
+
+        # --- 1b. Too late? An input check, but after 1a on purpose (see there). ---
+        # "< now", not "<= now": search offers a slot that starts exactly at now
+        # (its window is [now, ...)), so hold must accept the same slot.
+        if starts_at < now:
+            raise SlotUnavailable("That time has already passed.")
+
         # --- 2. Lock: customer first, then stylist. Always this order. --------
         # Holds the rows until commit or rollback, so any other hold for this
         # customer or this stylist waits here. Because every hold locks in the
         # same order, two holds can never each wait for the other (no deadlock).
-        if db.scalar(select(Customer.id).where(Customer.id == customer_id).with_for_update()) is None:
+        #
+        # key_share=True gives FOR NO KEY UPDATE, not FOR UPDATE. Two holds still
+        # queue (the mode conflicts with itself), but it doesn't conflict with the
+        # FOR KEY SHARE lock Postgres takes on a row whenever another row that
+        # points at it is inserted. Claiming the key in step 1a inserts such a row
+        # for the customer; with FOR UPDATE, two holds for one customer with two
+        # different keys would each hold KEY SHARE and wait for the other forever.
+        # The stylist lock uses the same mode: nothing needs FOR UPDATE's extra
+        # power (a hold never deletes the row or changes its key), one mode is
+        # simpler to reason about, and a future table that points at a stylist and
+        # is written before this lock can't recreate the same deadlock.
+        if db.scalar(select(Customer.id).where(Customer.id == customer_id).with_for_update(key_share=True)) is None:
             raise ValueError(f"Unknown customer {customer_id}")
-        if db.scalar(select(Staff.id).where(Staff.id == staff_id).with_for_update()) is None:
+        if db.scalar(select(Staff.id).where(Staff.id == staff_id).with_for_update(key_share=True)) is None:
             raise SlotUnavailable("That stylist doesn't exist.")
 
         # --- 3. Mark expired holds 'expired': this stylist's and this customer's.
@@ -223,6 +361,7 @@ def place_hold(
 
         # --- 6. Insert the hold. ----------------------------------------------------
         business = _business_for(db, service_id)
+        hold_expires_at = now + timedelta(minutes=business.hold_minutes)  # computed once
         hold = Booking(
             customer_id=customer_id,
             staff_id=staff_id,
@@ -230,15 +369,35 @@ def place_hold(
             starts_at=starts_at,
             ends_at=ends_at,                       # snapshot of today's duration
             status="held",
-            hold_expires_at=now + timedelta(minutes=business.hold_minutes),
+            hold_expires_at=hold_expires_at,
             price_cents=service.price_cents,       # snapshot of today's price
         )
         db.add(hold)
         db.flush()  # sends the INSERT now, so a constraint error surfaces here
 
-        # --- 7. Commit: saves the hold and releases both locks. ----------------------
+        result = HoldResult(
+            id=hold.id,
+            customer_id=customer_id,
+            staff_id=staff_id,
+            service_id=service_id,
+            starts_at=starts_at,
+            ends_at=ends_at,
+            hold_expires_at=hold_expires_at,
+            price_cents=service.price_cents,
+        )
+        if idempotency_key is not None:
+            # Store the answer next to the key, in the same transaction as the hold.
+            db.execute(
+                update(IdempotencyKey)
+                .where(IdempotencyKey.customer_id == customer_id, IdempotencyKey.key == idempotency_key)
+                .values(response=result.to_json())
+            )
+
+        # --- 7. Commit: saves the hold (and its key) and releases both locks. --------
+        # A refusal anywhere above rolls back instead, so the key row goes too:
+        # only successes are remembered, and a retried refusal runs fresh.
         db.commit()
-        return hold
+        return result
 
     except IntegrityError as error:
         db.rollback()
@@ -246,6 +405,10 @@ def place_hold(
         constraint = constraint_name(error)
         if constraint == "no_double_booking":
             raise SlotTaken("That slot was just taken.") from error
+        if constraint == "fk_idempotency_keys_customer_id_customers":
+            # The key is claimed before the customer lock, so an unknown customer is
+            # caught here by the key's foreign key. Same error as the lock check gives.
+            raise ValueError(f"Unknown customer {customer_id}") from error
         if constraint == "one_active_hold_per_customer":
             raise ActiveHoldExists() from error  # same outcome as step 4, so the same error
         raise

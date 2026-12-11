@@ -1,7 +1,8 @@
 from datetime import datetime, time
+from typing import Any
 
 from sqlalchemy import CheckConstraint, ForeignKey, Index, SmallInteger, String, func, text
-from sqlalchemy.dialects.postgresql import ExcludeConstraint
+from sqlalchemy.dialects.postgresql import JSONB, ExcludeConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -146,3 +147,22 @@ class Booking(Base):
     hold_expires_at: Mapped[datetime | None] = mapped_column()
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
     price_cents: Mapped[int]
+
+
+class IdempotencyKey(Base):
+    """One row per hold request that carried an idempotency key: the key, a
+    fingerprint of what was asked, and the answer that was sent. A retry with the
+    same (customer, key) gets the stored answer back. Deleted after 24 hours."""
+
+    __tablename__ = "idempotency_keys"
+
+    # The primary key is the pair: keys are only unique per customer, so one
+    # customer's key can never match another customer's stored answer.
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"), primary_key=True)
+    key: Mapped[str] = mapped_column(String(200), primary_key=True)
+    # sha256 of (staff, service, starts_at): catches a key reused for a different request.
+    request_hash: Mapped[str] = mapped_column(String(64))
+    # The success that was returned. Written in the same transaction as the hold.
+    response: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # For the 24-hour cleanup, which deletes by age.
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now(), index=True)

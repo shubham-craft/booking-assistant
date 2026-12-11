@@ -27,6 +27,9 @@ from app.booking import (
     BookingNotChangeable,
     BookingNotFound,
     HoldExpired,
+    HoldResult,
+    IdempotencyKeyReused,
+    InvalidIdempotencyKey,
     SlotTaken,
     SlotUnavailable,
     TooLateToCancel,
@@ -36,7 +39,17 @@ from app.booking import (
     place_hold,
     release_hold,
 )
-from app.db.models import Booking, Business, Customer, Service, Staff, StaffService, TimeOff, WorkingHours
+from app.db.models import (
+    Booking,
+    Business,
+    Customer,
+    IdempotencyKey,
+    Service,
+    Staff,
+    StaffService,
+    TimeOff,
+    WorkingHours,
+)
 
 DENVER = ZoneInfo("America/Denver")
 TUESDAY = date(2026, 12, 15)
@@ -97,8 +110,9 @@ def add_booking(salon, customer, stylist, service, hour, minute, status, hold_ex
     return booking
 
 
-def hold(salon, customer, stylist, service, hour, minute=0, now=NOW) -> Booking:
-    return place_hold(salon.db, customer.id, stylist.id, service.id, at(hour, minute), now=now)
+def hold(salon, customer, stylist, service, hour, minute=0, now=NOW, key=None) -> HoldResult:
+    return place_hold(salon.db, customer.id, stylist.id, service.id, at(hour, minute),
+                      now=now, idempotency_key=key)
 
 
 # --- the happy path ---------------------------------------------------------------
@@ -165,16 +179,15 @@ def test_inactive_service_is_refused(salon):
         hold(salon, salon.ava, salon.priya, salon.haircut, 10)
 
 
+def test_slot_starting_exactly_now_can_be_held(salon):
+    # Search offers a slot that starts exactly at now, so hold must accept it.
+    booking = hold(salon, salon.ava, salon.priya, salon.haircut, 14, 15, now=at(14, 15))
+    assert booking.starts_at == at(14, 15)
+
+
 def test_time_in_the_past_is_refused(salon):
     with pytest.raises(SlotUnavailable):
         hold(salon, salon.ava, salon.priya, salon.haircut, 10, now=at(11))
-
-
-def test_slot_starting_exactly_now_can_be_held(salon):
-    # Search offers a slot that starts exactly at now, so hold must accept it:
-    # place_hold refuses only starts_at < now.
-    booking = hold(salon, salon.ava, salon.priya, salon.haircut, 14, 15, now=at(14, 15))
-    assert booking.starts_at == at(14, 15)
 
 
 def test_naive_start_is_refused(salon):
@@ -284,8 +297,8 @@ def test_confirm_someone_elses_hold_is_not_found(salon):
     held = hold(salon, salon.ben, salon.priya, salon.haircut, 13)
     with pytest.raises(BookingNotFound):
         confirm_booking(salon.db, salon.ava.id, held.id, now=NOW)
-    salon.db.refresh(held)
-    assert held.status == "held"  # untouched
+    row = salon.db.get(Booking, held.id, populate_existing=True)
+    assert row is not None and row.status == "held"  # untouched
 
 
 def test_confirm_an_unknown_booking_is_not_found(salon):
@@ -408,6 +421,109 @@ def test_release_someone_elses_hold_is_not_found(salon):
         release_hold(salon.db, salon.ava.id, held.id)
 
 
+# --- idempotency keys --------------------------------------------------------------------
+
+def count(salon, model) -> int:
+    return len(salon.db.scalars(select(model)).all())
+
+
+def test_retry_with_the_same_key_returns_the_first_answer(salon):
+    first = hold(salon, salon.ava, salon.priya, salon.haircut, 13, key="conv_8:call_42")
+    retry = hold(salon, salon.ava, salon.priya, salon.haircut, 13, key="conv_8:call_42")
+    assert not first.replayed
+    assert retry.replayed
+    assert retry.id == first.id and retry.starts_at == first.starts_at
+    assert retry.hold_expires_at == first.hold_expires_at
+    assert count(salon, Booking) == 1  # no second hold, and no ActiveHoldExists
+
+
+def test_retry_after_things_changed_still_gets_the_first_answer(salon):
+    # The hold is confirmed, and the start time has passed. A late retry still gets
+    # the original answer: idempotency replays what was sent, not today's state.
+    first = hold(salon, salon.ava, salon.priya, salon.haircut, 13, key="k1")
+    confirm_booking(salon.db, salon.ava.id, first.id, now=NOW)
+    retry = hold(salon, salon.ava, salon.priya, salon.haircut, 13, key="k1", now=at(14))
+    assert retry.replayed and retry.id == first.id and retry.status == "held"
+
+
+@pytest.mark.parametrize("changed", ["stylist", "service", "time"])
+def test_same_key_for_a_different_request_is_refused(salon, changed):
+    # Each field must be part of the fingerprint: change any one and the key no longer fits.
+    hold(salon, salon.ava, salon.priya, salon.haircut, 13, key="k1")
+    stylist = salon.sam if changed == "stylist" else salon.priya
+    service = salon.colour if changed == "service" else salon.haircut
+    hour = 15 if changed == "time" else 13
+    with pytest.raises(IdempotencyKeyReused):
+        hold(salon, salon.ava, stylist, service, hour, key="k1")
+    assert count(salon, Booking) == 1
+
+
+@pytest.mark.parametrize(
+    "key, why",
+    [
+        pytest.param("", "it is empty", id="empty"),
+        pytest.param("x" * 201, "longer than 200", id="201 characters"),
+        pytest.param("caf\u00e9", "printable ASCII", id="not ASCII"),
+        pytest.param("a\tb", "printable ASCII", id="control character"),
+    ],
+)
+def test_invalid_keys_are_refused_before_any_work(salon, key, why):
+    with pytest.raises(InvalidIdempotencyKey, match=why):
+        hold(salon, salon.ava, salon.priya, salon.haircut, 13, key=key)
+    assert count(salon, Booking) == 0 and count(salon, IdempotencyKey) == 0
+
+
+def test_a_200_character_key_is_accepted(salon):
+    assert hold(salon, salon.ava, salon.priya, salon.haircut, 13, key="x" * 200).status == "held"
+
+
+@pytest.mark.parametrize("key", [None, "k1"], ids=["without a key", "with a key"])
+def test_unknown_customer_is_a_value_error(salon, key):
+    # customer_id comes from the session, so an unknown one is our bug (a 500), not a
+    # refusal. With a key, the key's foreign key catches it first; it must still be
+    # this ValueError, not a raw IntegrityError.
+    with pytest.raises(ValueError, match="Unknown customer"):
+        place_hold(salon.db, salon.ava.id + 1000, salon.priya.id, salon.haircut.id, at(13),
+                   now=NOW, idempotency_key=key)
+
+
+def test_keys_are_per_customer(salon):
+    # Ben happens to use Ava's key. It's a different (customer, key), so his request
+    # runs normally; he never sees Ava's stored answer.
+    ava = hold(salon, salon.ava, salon.priya, salon.haircut, 13, key="k1")
+    ben = hold(salon, salon.ben, salon.sam, salon.haircut, 15, key="k1")
+    assert not ben.replayed and ben.id != ava.id and ben.customer_id == salon.ben.id
+
+
+def test_a_refusal_is_not_remembered(salon):
+    # Only successes are stored: a refused request leaves no key, so its retry runs
+    # fresh, and succeeds once the slot is free.
+    taken = add_booking(salon, salon.ben, salon.priya, salon.haircut, 13, 0, "confirmed")
+    with pytest.raises(SlotUnavailable):
+        hold(salon, salon.ava, salon.priya, salon.haircut, 13, key="k1")
+    assert count(salon, IdempotencyKey) == 0
+
+    cancel_booking(salon.db, salon.ben.id, taken.id, now=NOW)
+    retry = hold(salon, salon.ava, salon.priya, salon.haircut, 13, key="k1")
+    assert not retry.replayed and retry.status == "held"
+
+
+def test_a_new_key_is_a_new_request(salon):
+    # Ava asking again (a new tool call, so a new key) isn't a retry: the one-hold
+    # rule answers it.
+    hold(salon, salon.ava, salon.priya, salon.haircut, 13, key="conv_8:call_42")
+    with pytest.raises(ActiveHoldExists):
+        hold(salon, salon.ava, salon.priya, salon.haircut, 13, key="conv_8:call_57")
+
+
+def test_the_key_stores_the_answer_with_the_hold(salon):
+    result = hold(salon, salon.ava, salon.priya, salon.haircut, 13, key="k1")
+    stored = salon.db.get(IdempotencyKey, (salon.ava.id, "k1"))
+    assert stored is not None and stored.response is not None
+    assert HoldResult.from_json(stored.response).id == result.id
+    assert len(stored.request_hash) == 64  # a sha256 fingerprint
+
+
 # --- the shared clock -------------------------------------------------------------------
 
 @pytest.mark.parametrize("action", ["place_hold", "confirm_booking", "cancel_booking"])
@@ -485,14 +601,14 @@ def committed_salon(engine):
     # Deletes every row in these tables. Safe because this is booking_test and every
     # other test rolls its data back, so this salon is the only committed data.
     with Session(engine) as db:  # children first, like reset() in the seed
-        for model in (Booking, WorkingHours, StaffService, Customer, Service, Staff, Business):
+        for model in (IdempotencyKey, Booking, WorkingHours, StaffService, Customer, Service, Staff, Business):
             db.execute(delete(model))
         db.commit()
 
 
 def run_at_the_same_moment(engine, attempts):
     """Run each (name, function) in its own thread and connection, all released
-    together by a barrier. Returns {name: booking id or the exception raised}."""
+    together by a barrier. Returns {name: what the call returned, or the exception raised}."""
     # timeout: if one thread dies before reaching the barrier, the other gives up
     # after 5 seconds instead of waiting forever.
     barrier = threading.Barrier(len(attempts), timeout=5)
@@ -502,7 +618,7 @@ def run_at_the_same_moment(engine, attempts):
         with Session(engine) as db:  # each request has its own connection
             try:
                 barrier.wait()
-                results[name] = call(db).id
+                results[name] = call(db)
             except Exception as error:
                 results[name] = error
 
@@ -517,6 +633,7 @@ def run_at_the_same_moment(engine, attempts):
 
 def clear_bookings(engine):
     with Session(engine) as db:
+        db.execute(delete(IdempotencyKey))
         db.execute(delete(Booking))
         db.commit()
 
@@ -536,7 +653,7 @@ def test_two_holds_at_the_same_moment_only_one_wins(engine, committed_salon):
             ("ava", lambda db: place_hold(db, s.ava, s.priya, s.haircut, at(13), now=NOW)),
             ("ben", lambda db: place_hold(db, s.ben, s.priya, s.haircut, at(13), now=NOW)),
         ])
-        wins = [r for r in results.values() if isinstance(r, int)]
+        wins = [r for r in results.values() if isinstance(r, HoldResult)]
         losses = [r for r in results.values() if isinstance(r, SlotUnavailable)]
         assert len(wins) == 1, (round_number, results)
         assert len(losses) == 1, (round_number, results)
@@ -561,7 +678,7 @@ def test_one_customer_two_stylists_at_the_same_moment(engine, committed_salon):
             ("priya", lambda db: place_hold(db, s.ava, s.priya, s.haircut, at(10), now=NOW)),
             ("sam", lambda db: place_hold(db, s.ava, s.sam, s.haircut, at(15), now=NOW)),
         ])
-        wins = [r for r in results.values() if isinstance(r, int)]
+        wins = [r for r in results.values() if isinstance(r, HoldResult)]
         refused = [r for r in results.values() if isinstance(r, ActiveHoldExists)]
         assert len(wins) == 1, (round_number, results)
         assert len(refused) == 1, (round_number, results)
@@ -572,4 +689,72 @@ def test_one_customer_two_stylists_at_the_same_moment(engine, committed_salon):
 
         with Session(engine) as db:
             assert len(db.scalars(select(Booking)).all()) == 1
+        clear_bookings(engine)
+
+
+def test_same_key_at_the_same_moment_does_the_work_once(engine, committed_salon):
+    """A double-click: two copies of one request, same key, at the same instant.
+    The second copy's key insert waits for the first transaction, then finds the
+    key and replays its answer. Both report the same hold, and only one exists.
+    Without the key, the second copy would get ActiveHoldExists instead."""
+    s = committed_salon
+    for round_number in range(5):
+        key = f"double-click-{round_number}"
+        results = run_at_the_same_moment(engine, [
+            ("a", lambda db: place_hold(db, s.ava, s.priya, s.haircut, at(13), now=NOW, idempotency_key=key)),
+            ("b", lambda db: place_hold(db, s.ava, s.priya, s.haircut, at(13), now=NOW, idempotency_key=key)),
+        ])
+        answers = [a for a in results.values() if isinstance(a, HoldResult)]
+        assert len(answers) == 2, (round_number, results)  # both copies got a hold back
+        assert len({a.id for a in answers}) == 1, (round_number, results)  # the same hold
+        # Exactly one copy did the work; the other took the replay path.
+        assert sorted(a.replayed for a in answers) == [False, True], (round_number, results)
+
+        with Session(engine) as db:
+            assert len(db.scalars(select(Booking)).all()) == 1
+            assert len(db.scalars(select(IdempotencyKey)).all()) == 1
+        clear_bookings(engine)
+
+
+def test_same_key_refused_at_the_same_moment_leaves_no_key(engine, committed_salon):
+    """Two copies of a request that will be refused (Ben already holds 13:00).
+    Copy A is refused and rolls back, taking its key row with it, so copy B
+    claims the key itself, runs fresh, and is refused too. No key is left behind:
+    only successes are remembered."""
+    s = committed_salon
+    for round_number in range(5):
+        with Session(engine) as db:
+            place_hold(db, s.ben, s.priya, s.haircut, at(13), now=NOW)  # Ben's hold, committed
+
+        key = f"refused-{round_number}"
+        results = run_at_the_same_moment(engine, [
+            ("a", lambda db: place_hold(db, s.ava, s.priya, s.haircut, at(13), now=NOW, idempotency_key=key)),
+            ("b", lambda db: place_hold(db, s.ava, s.priya, s.haircut, at(13), now=NOW, idempotency_key=key)),
+        ])
+        assert all(isinstance(r, SlotUnavailable) for r in results.values()), (round_number, results)
+
+        with Session(engine) as db:
+            assert db.scalars(select(IdempotencyKey)).all() == []
+        clear_bookings(engine)
+
+
+def test_one_customer_two_keys_at_the_same_moment_queue_without_deadlock(engine, committed_salon):
+    """Ava sends two different holds, each with its own key, at the same moment
+    (say one from the chat, one from a button). Claiming a key inserts a row that
+    points at Ava's customer row, and Postgres protects that reference with a
+    light FOR KEY SHARE lock on her row. The customer lock in step 2 must not
+    conflict with it, or the two requests deadlock: each holds KEY SHARE and waits
+    for the other to release it. With FOR NO KEY UPDATE they queue, and the
+    second gets ActiveHoldExists, the same as without keys."""
+    s = committed_salon
+    for round_number in range(10):
+        results = run_at_the_same_moment(engine, [
+            ("priya", lambda db: place_hold(db, s.ava, s.priya, s.haircut, at(10), now=NOW,
+                                            idempotency_key=f"chat-{round_number}")),
+            ("sam", lambda db: place_hold(db, s.ava, s.sam, s.haircut, at(15), now=NOW,
+                                          idempotency_key=f"button-{round_number}")),
+        ])
+        wins = [r for r in results.values() if isinstance(r, HoldResult)]
+        refused = [r for r in results.values() if isinstance(r, ActiveHoldExists)]
+        assert len(wins) == 1 and len(refused) == 1, (round_number, results)
         clear_bookings(engine)

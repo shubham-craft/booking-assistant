@@ -41,7 +41,7 @@ Every time in the conversation is salon time (business.time_zone, an IANA name s
 - Money is integer cents, never floats.
 - Identity always comes from the session, never from the request body or the model.
 - The model never confirms a booking. There is no confirm tool; only the customer's button calls confirm.
-- Code that writes bookings locks the stylist's row (SELECT ... FOR UPDATE) before checking for overlaps.
+- Code that writes bookings locks the stylist's row (SELECT ... FOR NO KEY UPDATE, i.e. with_for_update(key_share=True)) before checking for overlaps. place_hold locks the customer's row the same way. Why not FOR UPDATE: NO KEY UPDATE still makes holds queue, but doesn't clash with the FOR KEY SHARE lock a foreign-key insert takes, which deadlocked two holds for one customer with different idempotency keys.
 - Every POST that creates something takes an Idempotency-Key header.
 - Change the schema only through Alembic migrations.
 - Secrets live in .env, which is never committed.

@@ -165,13 +165,13 @@ The hard part is making requests take turns. LeetCode runs one call at a time ag
 | Approach | How it works | Trade-off |
 | --- | --- | --- |
 | A Python lock | Requests wait on a lock in the app's memory | Works only while the app is one process; with two workers or two servers, each has its own lock |
-| Lock the stylist's row (our choice) | `SELECT ... FOR UPDATE` on the stylist; a second request for the same stylist waits until the first commits | Your Python check stays the rule; every code path that writes bookings must take the lock |
+| Lock the stylist's row (our choice) | `SELECT ... FOR NO KEY UPDATE` on the stylist; a second request for the same stylist waits until the first commits | Your Python check stays the rule; every code path that writes bookings must take the lock |
 | Serializable transactions | Postgres spots the conflict and fails one transaction | Needs retry logic; harder to reason about |
 | Exclusion constraint (backstop) | The database refuses the overlapping row | Correct even if code forgets the lock; needs range types |
 
 So `place_hold` does its work in one transaction:
 
-1. Lock the stylist's row with `SELECT ... FOR UPDATE` (in SQLAlchemy, `.with_for_update()`). A second request for the same stylist waits here; requests for other stylists don't.
+1. Lock the stylist's row with `SELECT ... FOR NO KEY UPDATE` (in SQLAlchemy, `.with_for_update(key_share=True)`). A second request for the same stylist waits here; requests for other stylists don't. Why not plain `FOR UPDATE`: NO KEY UPDATE still makes holds queue, but doesn't clash with the `FOR KEY SHARE` lock a foreign-key insert takes, which deadlocked two holds for one customer with different idempotency keys. (place_hold locks the customer's row the same way.)
 2. Load that stylist's active bookings and run `overlaps` against each one.
 3. Insert the hold if the slot is free, then commit. Committing releases the lock, so the waiting request now sees the new hold and gets 409 Conflict.
 
@@ -968,7 +968,7 @@ Every term used above, in one line.
 | CI | Running tests automatically on every push (GitHub Actions here) |
 | Docker | Runs software in a container so it behaves the same everywhere |
 | Environment variable / `.env` | Settings and secrets kept outside the code |
-| Row lock (SELECT ... FOR UPDATE) | Locks rows until your transaction ends, so a second request for them waits its turn |
+| Row lock (SELECT ... FOR NO KEY UPDATE) | Locks rows until your transaction ends, so a second request for them waits its turn |
 | Check-then-act race | Two requests both check, both see the slot free, and both act |
 | Homebrew | The Mac's package manager: brew install \<tool> |
 | Virtual environment (.venv) | A folder holding the project's own Python and packages |
