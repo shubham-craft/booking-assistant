@@ -35,12 +35,16 @@ Every time in the conversation is salon time (business.time_zone, an IANA name s
 | Tool wrapper, on the way out | Convert with .astimezone(ZoneInfo(business.time_zone)) and send local text. |
 
 - The LLM turns words into dates ("next Monday after 3" -> "2026-12-07T15:00"). Python turns dates into moments. The LLM never does zone or DST maths.
-- The system prompt gives today's date and time in salon time, the salon's time zone, opening hours and the service list.
+- The system prompt gives today's date and time in salon time and the salon's time zone. It does not list services or opening hours: those come from tools (list_services, search_availability), so the prompt never goes stale, and hours differ per stylist anyway.
 - A missing end time is filled in by the wrapper (midnight at the end of that local day), not by the LLM. The wrapper caps searches at 14 local days. search_availability has a looser 15-day safety limit (MAX_WINDOW) so a direct caller can't request a year; it allows for the DST hour and the midnight end.
 - Weekday is 0 = Monday to 6 = Sunday (Python's date.weekday()).
 - Money is integer cents, never floats.
 - Identity always comes from the session, never from the request body or the model.
-- The model never confirms a booking. There is no confirm tool; only the customer's button calls confirm.
+- The model never confirms or cancels a booking. There is no confirm tool and no cancel tool; only the customer's buttons call confirm and cancel.
+- The model never supplies identity, business_id, db or idempotency keys. They come from the server, in ToolContext.
+- Every model tool call goes through run_tool (app/agent/tools.py). Nothing else runs a tool for the model.
+- If a model tool call has no ID (Gemini's FunctionCall.id is optional), the loop generates a UUID and stores it with the call. The idempotency key (conversation_id + tool_call_id) never contains None; ToolContext refuses an empty or None conversation_id or tool_call_id as the backstop.
+- Tool errors go back to the model as {"error": <code>, "message": <plain text>}, with no tracebacks, SQL or other internal details.
 - Code that writes bookings locks the stylist's row (SELECT ... FOR NO KEY UPDATE, i.e. with_for_update(key_share=True)) before checking for overlaps. place_hold locks the customer's row the same way. Why not FOR UPDATE: NO KEY UPDATE still makes holds queue, but doesn't clash with the FOR KEY SHARE lock a foreign-key insert takes, which deadlocked two holds for one customer with different idempotency keys.
 - Every POST that creates something takes an Idempotency-Key header.
 - Change the schema only through Alembic migrations.
