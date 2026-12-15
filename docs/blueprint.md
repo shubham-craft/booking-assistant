@@ -194,7 +194,7 @@ Expired holds must stop blocking the slot. A constraint can't compare against th
 - **Store UTC, show local.** Every timestamp is `timestamptz`; the page converts to the salon's time zone for display.
 - **Never add a fixed offset.** Working hours are local clock times (9:00 to 17:00 in `America/Denver`). Convert them date by date with Python's `zoneinfo`. Denver moved from UTC−6 to UTC−7 on November 1, 2026, so a hard-coded offset would shift every slot after that date by an hour.
 - **Odd days exist.** On March 14, 2027, 2:00 to 3:00 AM won't exist in Denver; on a fall-back day, 1:00 to 2:00 AM happens twice. Salon hours rarely touch those times, but your slot generator must not crash on them, and a test should prove it.
-- **The model needs the date.** Put today's date, the current time and the salon's time zone into the assistant's instructions, or "next Tuesday" is a guess. Tools accept ISO 8601 times with an offset (`2026-11-24T17:30:00-07:00`), and the server rejects times without one.
+- **The model needs the date.** Put today's date, the current time and the salon's time zone into the assistant's instructions, or "next Tuesday" is a guess. Tools take salon-local text with no offset: dates as `2026-11-24`, clock times as `17:00`, a slot as `2026-11-24T17:30`. The tool wrapper attaches the salon's zone, so the model never does zone or DST maths, and a time with an offset is refused as `invalid_arguments`.
 
 ### 4. Double clicks and retries
 
@@ -337,16 +337,44 @@ You describe each tool with a name, a plain description and a JSON Schema for it
 ```json
 {
   "name": "search_availability",
-  "description": "Find free start times for a service. All times are ISO 8601 with a time-zone offset.",
-  "input_schema": {
-    "type": "object",
+  "description": "Find free start times for one service at this salon, earliest first, in salon-local time. Needs a service_id from list_services. Search one day or a range of up to 14 days; use earliest_start and latest_start for requests like 'after 5' or 'mornings'. Each slot has a staff_id, the stylist's name, a starts_at (salon-local) and a label to show the customer. Offer only slots this tool returned. An empty list means nothing is free in that range: say so and offer to search other days or times.",
+  "parameters": {
+    "additionalProperties": false,
     "properties": {
-      "service": {"type": "string", "description": "Service name, e.g. Haircut"},
-      "from":    {"type": "string", "format": "date-time"},
-      "to":      {"type": "string", "format": "date-time"},
-      "staff":   {"type": "string", "description": "Optional stylist name"}
+      "service_id": {
+        "description": "From list_services.",
+        "type": "integer"
+      },
+      "date_from": {
+        "description": "First day to search, YYYY-MM-DD, salon-local.",
+        "format": "date",
+        "type": "string"
+      },
+      "date_to": {
+        "format": "date",
+        "type": "string",
+        "description": "Last day to search, YYYY-MM-DD, inclusive. Leave out for one day."
+      },
+      "earliest_start": {
+        "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+        "type": "string",
+        "description": "Only slots starting at or after this local time, HH:MM (24-hour)."
+      },
+      "latest_start": {
+        "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+        "type": "string",
+        "description": "Only slots starting at or before this local time, HH:MM (24-hour)."
+      },
+      "staff_id": {
+        "type": "integer",
+        "description": "Only this stylist. Use only a staff_id from an earlier search result."
+      }
     },
-    "required": ["service", "from", "to"]
+    "required": [
+      "service_id",
+      "date_from"
+    ],
+    "type": "object"
   }
 }
 ```
@@ -358,11 +386,11 @@ The November 24 conversation, as the model and your code see it:
 | Step | From → to | What travels |
 | --- | --- | --- |
 | 1 | Customer → model | "Can I get a haircut next Tuesday after 5?" |
-| 2 | Model → your code | Call `search_availability` with Haircut, `2026-11-24T17:00:00-07:00` to `2026-11-24T21:00:00-07:00` |
+| 2 | Model → your code | Call `search_availability` with Haircut's `service_id`, `date_from` `2026-11-24` and `earliest_start` `17:00` |
 | 3 | Your code → model | The tool's result: Sam at 5:30, Ana at 6:15 |
 | 4 | Model → customer | "I have 5:30 with Sam or 6:15 with Ana. Which works?" |
 | 5 | Customer → model | "5:30 with Sam." |
-| 6 | Model → your code | Call `hold_slot` with Haircut, Sam, `2026-11-24T17:30:00-07:00` |
+| 6 | Model → your code | Call `hold_slot` with Haircut, Sam, `2026-11-24T17:30` |
 | 7 | Your code → model and page | Booking 103 is held; the page also gets an event to show a Confirm card for 103 |
 | 8 | Model → customer | "Haircut with Sam, Tue Nov 24, 5:30 to 6:00 PM, $25. Tap Confirm to book it." |
 
@@ -399,7 +427,7 @@ Write this loop yourself before trying an agent framework. Frameworks help later
 
 | What happens | What your code does | What the model does next |
 | --- | --- | --- |
-| Bad arguments, like a time without an offset | Returns the error text: "start must include an offset, like 2026-11-24T17:30:00-07:00" | Usually fixes the call on its next step |
+| Bad arguments, like a time with an offset or not written as HH:MM (`5pm`) | Returns `invalid_arguments`: "earliest_start: String should match pattern '^([01][0-9]\|2[0-3]):[0-5][0-9]$'" | Fixes the call on its next step, without telling the customer |
 | A rule says no, like a slot just taken | Returns the reason and nothing changes | Offers other times |
 | The model repeats the same call | Your code made the idempotency key, so the repeat changes nothing | Carries on |
 | The provider is slow or down | Timeout, retry with backoff, then a friendly error | (your Maersk retry module, again) |
