@@ -246,3 +246,32 @@ def test_slot_starting_exactly_now_is_offered(salon):
     # The window becomes [now, ...), and a half-open range includes its start.
     # place_hold accepts the same slot (test_slot_starting_exactly_now_can_be_held).
     assert priya_haircut_starts(salon, now=at(14, 15))[0] == "14:15"
+
+
+# --- more than one salon ----------------------------------------------------------
+
+def test_each_salon_uses_its_own_time_zone(salon):
+    """A second salon in another zone: searches work for both, each in its own zone.
+    (search_availability used to read "the only business" and crashed here.)"""
+    ny = Business(name="NY Salon", time_zone="America/New_York")
+    salon.db.add(ny)
+    salon.db.flush()
+    lee = Staff(business_id=ny.id, name="Lee")
+    ny_cut = Service(business_id=ny.id, name="Haircut", duration_minutes=30, price_cents=5000)
+    salon.db.add_all([lee, ny_cut])
+    salon.db.flush()
+    salon.db.add_all([
+        StaffService(staff_id=lee.id, service_id=ny_cut.id),
+        WorkingHours(staff_id=lee.id, weekday=1, start_time=time(9), end_time=time(17)),
+    ])
+    salon.db.flush()
+
+    new_york = ZoneInfo("America/New_York")
+    ny_slots = search_availability(
+        salon.db, ny_cut.id,
+        window_start=datetime.combine(TUESDAY, time(0), tzinfo=new_york),
+        window_end=datetime.combine(TUESDAY + timedelta(days=1), time(0), tzinfo=new_york),
+        now=NOW,
+    )
+    assert ny_slots[0].starts_at.astimezone(new_york).strftime("%H:%M") == "09:00"
+    assert priya_haircut_starts(salon)[0] == "10:00"  # the Denver salon is unaffected

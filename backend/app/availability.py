@@ -369,8 +369,11 @@ def search_availability(
     # Minutes from the table -> a timedelta we can add to datetimes.
     duration = timedelta(minutes=service.duration_minutes)
 
-    # One salon for now, so read its single row. .one() raises if there are 0 or 2+.
-    business = db.scalars(select(Business)).one()
+    # The salon this service belongs to (not "the only salon": there can be many).
+    # The foreign key guarantees the row exists.
+    business = db.get(Business, service.business_id)
+    if business is None:
+        raise RuntimeError(f"Service {service_id} has no business")
     # The zone used to turn clock times into moments.
     tz = ZoneInfo(business.time_zone)
 
