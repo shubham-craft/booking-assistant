@@ -8,8 +8,10 @@ from sqlalchemy.orm import Session
 from app.db.models import (
     Booking,
     Business,
+    Conversation,
     Customer,
     IdempotencyKey,
+    Message,
     Service,
     Staff,
     StaffService,
@@ -24,6 +26,8 @@ def reset(db: Session) -> None:
     if engine.url.host not in ("localhost", "127.0.0.1"):
         raise RuntimeError(f"Refusing to reset {engine.url.host}: seed only runs on a local database.")
 
+    db.execute(delete(Message))         # points at conversations
+    db.execute(delete(Conversation))    # points at customers and the business
     db.execute(delete(IdempotencyKey))  # points at customers
     db.execute(delete(Booking))
     db.execute(delete(TimeOff))

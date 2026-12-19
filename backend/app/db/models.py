@@ -1,3 +1,4 @@
+import uuid
 from datetime import datetime, time
 from typing import Any
 
@@ -166,3 +167,40 @@ class IdempotencyKey(Base):
     response: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     # For the 24-hour cleanup, which deletes by age.
     created_at: Mapped[datetime] = mapped_column(server_default=func.now(), index=True)
+
+
+class Conversation(Base):
+    """One chat between a customer and one salon's assistant."""
+
+    __tablename__ = "conversations"
+
+    # A UUID, not 1, 2, 3...: it appears in the browser and in idempotency keys,
+    # so it shouldn't be guessable or reveal how many chats exist.
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[int] = mapped_column(ForeignKey("business.id"))
+    # Indexed for "my conversations" and for checking who owns one.
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class Message(Base):
+    """One entry in a conversation, in order. role says who wrote it:
+    'user'  {"text": ...}
+    'model' {"text": ... or null, "tool_calls": [{"id", "name", "args"}], "raw": ...}
+    'tool'  {"results": [{"id", "name", "result"}]}
+    "raw" is the provider's own copy of the model's turn (Gemini's carries hidden
+    thought signatures that must be sent back unchanged)."""
+
+    __tablename__ = "messages"
+    __table_args__ = (
+        CheckConstraint("role IN ('user', 'model', 'tool')", name="valid_role"),
+        # Every read is "this conversation's messages in order".
+        Index("ix_messages_conversation_id_id", "conversation_id", "id"),
+    )
+
+    # Ever-increasing, so ORDER BY id is the order messages were written.
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("conversations.id"))
+    role: Mapped[str] = mapped_column(String(10))
+    content: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
