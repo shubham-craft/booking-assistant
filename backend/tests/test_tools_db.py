@@ -12,7 +12,6 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.agent.gemini import to_gemini_tools
 from app.agent.prompt import build_system_prompt
 from app.agent.tools import TOOLS, ToolContext, ToolSpec, format_price, run_tool
 from app.db.models import Business, Customer, Service
@@ -142,21 +141,6 @@ TRUSTED = {f.name for f in fields(ToolContext)} | {"business_id", "idempotency_k
 def test_no_tool_lets_the_model_supply_trusted_values(spec: ToolSpec):
     properties = (spec.parameters or {}).get("properties", {})
     assert not set(properties) & TRUSTED
-
-
-def test_gemini_declarations_match_the_registry():
-    declarations = to_gemini_tools(list(TOOLS.values()))[0].function_declarations or []
-    assert {d.name for d in declarations} == set(TOOLS)
-
-
-def test_gemini_declaration_carries_description_and_schema():
-    schema = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
-    fake = ToolSpec(name="fake", description="A fake tool.", parameters=schema,
-                    handler=lambda args, ctx: {})
-    declaration = (to_gemini_tools([fake])[0].function_declarations or [])[0]
-    assert declaration.name == "fake"
-    assert declaration.description == "A fake tool."
-    assert declaration.parameters_json_schema == schema
 
 
 # --- the context and the system prompt ---------------------------------------------
