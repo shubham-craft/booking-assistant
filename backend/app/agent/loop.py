@@ -32,7 +32,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.agent.prompt import build_system_prompt
-from app.agent.tools import TOOLS, ToolContext, ToolSpec, run_tool
+from app.agent.tools import TOOLS, ToolContext, ToolSpec, live_hold_id, recover_tool, run_tool
 from app.db.models import Business, Conversation, Message
 
 logger = logging.getLogger(__name__)
@@ -79,6 +79,11 @@ class TurnResult:
     reply: str
     rounds: int                # how many times the model was called
     tools_run: list[str]       # tool names in the order they ran
+    # The customer's live hold right now, read from the bookings table at the end
+    # of the turn: React shows a Confirm button exactly when this is set. Reading
+    # the truth (not this turn's tool calls) covers a hold from an earlier turn, a
+    # release, an expiry, and a refusal because a hold already exists.
+    held_booking_id: int | None = None
 
 
 Trace = Callable[[str], None]  # optional: print each step (the demo script uses it)
@@ -130,13 +135,13 @@ def run_turn(
         except Exception:
             logger.exception("model call failed (conversation=%s, round=%s)", conv_id, round_no)
             db.rollback()
-            return _fallback(db, conversation, UNAVAILABLE_REPLY, round_no, tools_run, say)
+            return _fallback(db, conversation, UNAVAILABLE_REPLY, round_no, tools_run, business, customer_id, now, say)
 
         # An empty answer (blocked, cut off at the token limit, no parts at all) is
         # never saved: a model turn with nothing in it can't be sent back to the
         # model, and would break every later turn of this conversation.
         if not turn.tool_calls and not (turn.text or "").strip():
-            return _fallback(db, conversation, STUCK_REPLY, round_no, tools_run, say)
+            return _fallback(db, conversation, STUCK_REPLY, round_no, tools_run, business, customer_id, now, say)
 
         # A call with no id gets one of ours, so its idempotency key is never "conv:None".
         for call in turn.tool_calls:
@@ -157,7 +162,8 @@ def run_turn(
         if not turn.tool_calls:
             reply = (turn.text or "").strip()   # not empty: checked above
             say(f"round {round_no}: model answers")
-            return TurnResult(conv_id, reply, round_no, tools_run)
+            return TurnResult(conv_id, reply, round_no, tools_run,
+                              _held_now(db, business, customer_id, now))
 
         results = []
         for call in turn.tool_calls:
@@ -172,7 +178,7 @@ def run_turn(
 
     # Step 5: the model kept asking for tools.
     logger.warning("conversation %s hit %s rounds", conv_id, MAX_ROUNDS)
-    return _fallback(db, conversation, STUCK_REPLY, MAX_ROUNDS, tools_run, say)
+    return _fallback(db, conversation, STUCK_REPLY, MAX_ROUNDS, tools_run, business, customer_id, now, say)
 
 
 # ---------------------------------------------------------------------------
@@ -236,11 +242,13 @@ def _finish_dangling_calls(db: Session, business: Business, customer_id: int,
     ran: list[str] = []
     if last.content.get("repair_started"):
         # A repair already started and never finished: the call itself may be
-        # what crashes the process, so don't run it again.
-        # (For hold_slot: look up the stored idempotency answer here first, since
-        # a hold may exist even though the repair died.)
-        say("an earlier repair never finished: saving errors instead of retrying")
-        results = [_result(call, gave_up) for call in calls]
+        # what crashes the process, so don't run it again. But a writing tool
+        # may have succeeded before the crash (place_hold commits, then the
+        # process died): ask the tool's recover() before saying "couldn't finish".
+        say("an earlier repair never finished: reporting instead of retrying")
+        for call in calls:
+            recovered = _recover(db, business, customer_id, conv_id, call, now)
+            results.append(_result(call, recovered or gave_up))
     else:
         # Saved BEFORE the calls run: if a call kills the process, the next turn
         # sees this marker and takes the branch above instead of crashing again.
@@ -260,6 +268,32 @@ def _finish_dangling_calls(db: Session, business: Business, customer_id: int,
     _save(db, conversation, "tool", {"results": results})
     db.commit()
     return ran
+
+
+def _recover(db: Session, business: Business, customer_id: int, conv_id: str,
+             call: ToolCall, now: datetime) -> dict[str, Any] | None:
+    """The tool's own answer for a call that won't be run again, if it has one.
+    Goes through tools.recover_tool, which never raises."""
+    if not call.id:
+        return None
+    ctx = ToolContext(db=db, business=business, customer_id=customer_id,
+                      conversation_id=conv_id, tool_call_id=call.id, now=now)
+    return recover_tool(call.name, call.args, ctx)
+
+
+def _held_now(db: Session, business: Business, customer_id: int, now: datetime) -> int | None:
+    """For TurnResult.held_booking_id. If even this read fails, no button is shown
+    this turn; the next turn shows it again if the hold is still live."""
+    try:
+        held = live_hold_id(db, business, customer_id, now)
+        # End the read's transaction: a session left "idle in transaction"
+        # holds a pooled connection, which is what step 4 avoids too.
+        db.commit()
+        return held
+    except Exception:
+        logger.exception("couldn't read the live hold for customer %s", customer_id)
+        db.rollback()
+        return None
 
 
 def _result(call: ToolCall, result: dict[str, Any]) -> dict[str, Any]:
@@ -289,13 +323,16 @@ def _load_history(db: Session, conversation: Conversation) -> list[dict[str, Any
 
 
 def _fallback(db: Session, conversation: Conversation, reply: str, rounds: int,
-              tools_run: list[str], say: Trace) -> TurnResult:
+              tools_run: list[str], business: Business, customer_id: int, now: datetime,
+              say: Trace) -> TurnResult:
     """Save a plain reply in the model's place, so the history still alternates."""
     _save(db, conversation, "model", {"text": reply, "tool_calls": [], "raw": None,
                                       "fallback": True})
     db.commit()
     say(f"fallback: {reply}")
-    return TurnResult(str(conversation.id), reply, rounds, tools_run)
+    # A hold that succeeded before things went wrong still gets its Confirm button.
+    return TurnResult(str(conversation.id), reply, rounds, tools_run,
+                      _held_now(db, business, customer_id, now))
 
 
 def _short(result: dict[str, Any]) -> str:

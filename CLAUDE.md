@@ -42,7 +42,7 @@ Every time in the conversation is salon time (business.time_zone, an IANA name s
 - Identity always comes from the session, never from the request body or the model.
 - The model never confirms or cancels a booking. There is no confirm tool and no cancel tool; only the customer's buttons call confirm and cancel.
 - The model never supplies identity, business_id, db or idempotency keys. They come from the server, in ToolContext.
-- Every model tool call goes through run_tool (app/agent/tools.py). Nothing else runs a tool for the model.
+- Every model tool call goes through run_tool (app/agent/tools.py). The only other path into a tool's code is recover_tool, used by the crash repair when it gives up on a call instead of running it again.
 - If a model tool call has no ID (Gemini's FunctionCall.id is optional), the loop generates a UUID and stores it with the call. The idempotency key (conversation_id + tool_call_id) never contains None; ToolContext refuses an empty or None conversation_id or tool_call_id as the backstop.
 - Tool errors go back to the model as {"error": <code>, "message": <plain text>}, with no tracebacks, SQL or other internal details.
 - Code that writes bookings locks the stylist's row (SELECT ... FOR NO KEY UPDATE, i.e. with_for_update(key_share=True)) before checking for overlaps. place_hold locks the customer's row the same way. Why not FOR UPDATE: NO KEY UPDATE still makes holds queue, but doesn't clash with the FOR KEY SHARE lock a foreign-key insert takes, which deadlocked two holds for one customer with different idempotency keys.

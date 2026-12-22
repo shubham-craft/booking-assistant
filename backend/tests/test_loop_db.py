@@ -5,13 +5,13 @@ The fake also records what it was sent, so the tests can check what the model
 would have seen each round.
 """
 
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.agent import loop
@@ -20,7 +20,8 @@ from app.agent.loop import (
 )
 from app.agent.tools import ToolSpec
 from app.db.models import (
-    Business, Conversation, Customer, Message, Service, Staff, StaffService, WorkingHours,
+    Booking, Business, Conversation, Customer, Message, Service, Staff, StaffService,
+    WorkingHours,
 )
 
 DENVER = ZoneInfo("America/Denver")
@@ -112,7 +113,7 @@ def test_plain_answer_takes_one_round(salon):
     # What the model was sent: the rules (with the salon), the whole menu, the message.
     request = model.requests[0]
     assert "Test Salon" in request["system"]
-    assert request["tools"] == ["list_services", "search_availability"]
+    assert request["tools"] == ["list_services", "search_availability", "hold_slot", "release_hold"]
     assert request["history"] == [{"role": "user", "content": {"text": "hello"}}]
 
 
@@ -424,3 +425,205 @@ def test_naive_now_is_refused(salon):
     with pytest.raises(ValueError):
         run_turn(salon.db, FakeModel(), salon.business, salon.ava.id, "hi",
                  now=datetime(2026, 12, 14, 12, 0))
+
+
+# --- holds through the loop -------------------------------------------------------------
+
+SLOT = "2026-12-15T17:30"
+
+
+def _hold_args(salon):
+    return {"service_id": salon.haircut.id, "staff_id": salon.sam.id, "starts_at": SLOT}
+
+
+def _avas_booking(salon):
+    return salon.db.scalars(select(Booking).where(Booking.customer_id == salon.ava.id)).one()
+
+
+def _held_conversation(salon):
+    """Turn 1: Ava holds 5:30 with Sam. Returns that turn's result."""
+    return turn(salon, FakeModel(asks(("hold_slot", _hold_args(salon), "call_H")), says("Held.")),
+                "5:30 with Sam")
+
+
+def test_a_hold_sets_held_booking_id_for_the_confirm_button(salon):
+    result = _held_conversation(salon)
+    assert result.held_booking_id == _avas_booking(salon).id
+    assert result.tools_run == ["hold_slot"]
+
+
+def test_the_button_stays_on_later_turns_while_the_hold_is_live(salon):
+    first = _held_conversation(salon)
+    later = turn(salon, FakeModel(says("Anything else?")), "thanks",
+                 conversation_id=first.conversation_id)
+    assert later.held_booking_id == first.held_booking_id
+
+
+def test_a_refused_second_hold_still_shows_the_existing_hold(salon):
+    first = _held_conversation(salon)
+    again = turn(salon, FakeModel(asks(("hold_slot", _hold_args(salon), "call_K")),
+                                  says("You already hold that.")),
+                 "5:30 with Sam again", conversation_id=first.conversation_id)
+    refusal = stored(salon, first.conversation_id)[-2][1]["results"][0]["result"]
+    assert refusal["error"] == "active_hold_exists"
+    assert again.held_booking_id == first.held_booking_id   # she can still confirm it
+
+
+def test_hold_then_release_in_the_same_turn_clears_the_button(salon):
+    model = FakeModel(
+        asks(("hold_slot", _hold_args(salon), "call_H")),
+        asks(("release_hold", {"booking_id": None}, "call_R")),   # filled in below
+        says("Released."),
+    )
+    # The model learns the booking id from the hold's result, so script round 2
+    # after round 1 has run: replace the placeholder when the model is asked.
+    real_generate = model.generate
+
+    def generate(system, tools, history):
+        if len(model.requests) == 1:
+            booking_id = history[-1]["content"]["results"][0]["result"]["booking_id"]
+            next_turn = model.turns[0]
+            assert isinstance(next_turn, ModelTurn)
+            next_turn.tool_calls[0].args["booking_id"] = booking_id
+        return real_generate(system, tools, history)
+
+    model.generate = generate          # type: ignore[method-assign]
+    result = turn(salon, model, "hold 5:30 with Sam... actually no")
+    assert result.tools_run == ["hold_slot", "release_hold"]
+    assert result.held_booking_id is None
+    assert _avas_booking(salon).status == "released"
+
+
+def test_a_release_in_a_later_turn_clears_the_button(salon):
+    first = _held_conversation(salon)
+    model = FakeModel(asks(("release_hold", {"booking_id": first.held_booking_id}, "call_R")),
+                      says("Released."))
+    second = turn(salon, model, "never mind", conversation_id=first.conversation_id)
+    assert second.held_booking_id is None
+    assert _avas_booking(salon).status == "released"
+
+
+def test_an_expired_hold_shows_no_button(salon):
+    first = _held_conversation(salon)
+    later = run_turn(salon.db, FakeModel(says("Hi again")), salon.business, salon.ava.id, "hi",
+                     conversation_id=first.conversation_id, now=NOW + timedelta(minutes=10))
+    assert later.held_booking_id is None
+
+
+@pytest.mark.parametrize("after_the_hold", ["model_down", "empty_answer", "out_of_rounds"])
+def test_a_hold_keeps_its_button_on_every_fallback(salon, after_the_hold):
+    hold_turn = asks(("hold_slot", _hold_args(salon), "call_H"))
+    if after_the_hold == "model_down":
+        model = FakeModel(hold_turn, RuntimeError("503"))
+        expected = UNAVAILABLE_REPLY
+    elif after_the_hold == "empty_answer":
+        model = FakeModel(hold_turn, says(""))
+        expected = STUCK_REPLY
+    else:
+        model = FakeModel(hold_turn, *[asks(("list_services", {}, f"c{i}"))
+                                       for i in range(loop.MAX_ROUNDS - 1)])
+        expected = STUCK_REPLY
+    result = turn(salon, model, "5:30 with Sam")
+    assert result.reply == expected
+    assert result.held_booking_id == _avas_booking(salon).id
+
+
+def _crash_after_the_hold(salon, repair_already_died=False):
+    """Turn 1 held and committed; then the server died before saving the tool
+    result: keep only the customer's message and the model's hold request."""
+    first = _held_conversation(salon)
+    rows = salon.db.scalars(select(Message).where(Message.conversation_id == first.conversation_id)
+                            .order_by(Message.id)).all()
+    if repair_already_died:
+        rows[1].content = {**rows[1].content, "repair_started": True}
+    for m in rows[2:]:
+        salon.db.delete(m)
+    salon.db.commit()
+    return first
+
+
+def test_repair_of_a_hold_that_committed_replays_it_and_shows_the_button(salon):
+    first = _crash_after_the_hold(salon)
+    result = turn(salon, FakeModel(says("Yes, it's held.")), "did it work?",
+                  conversation_id=first.conversation_id)
+    holds = salon.db.scalars(select(Booking).where(Booking.customer_id == salon.ava.id)).all()
+    assert len(holds) == 1                                  # replayed, not held twice
+    assert result.held_booking_id == holds[0].id
+    repaired = stored(salon, first.conversation_id)[2][1]["results"][0]["result"]
+    assert repaired["status"] == "held" and "earlier attempt" in repaired["note"]
+
+
+def test_a_give_up_repair_still_finds_a_committed_hold(salon):
+    first = _crash_after_the_hold(salon, repair_already_died=True)
+    result = turn(salon, FakeModel(says("It's held.")), "hello?",
+                  conversation_id=first.conversation_id)
+    repaired = stored(salon, first.conversation_id)[2][1]["results"][0]["result"]
+    assert repaired["status"] == "held"                     # not "couldn't finish"
+    assert result.held_booking_id == first.held_booking_id
+    assert result.tools_run == []                           # nothing was run again
+
+
+def test_a_give_up_repair_of_a_hold_that_never_committed_says_so(salon):
+    conversation = _conversation_ending_with(salon, Message(role="model", content={
+        "text": None, "raw": None, "repair_started": True,
+        "tool_calls": [{"id": "call_H", "name": "hold_slot", "args": _hold_args(salon)}]}))
+    result = turn(salon, FakeModel(says("Sorry, that didn't go through.")), "hello?",
+                  conversation_id=str(conversation.id))
+    repaired = stored(salon, conversation.id)[2][1]["results"][0]["result"]
+    assert repaired["error"] == "internal_error" and "couldn't finish" in repaired["message"]
+    assert result.held_booking_id is None
+
+
+def test_a_give_up_repair_survives_recover_itself_failing(salon, monkeypatch):
+    from dataclasses import replace
+    from app.agent import tools
+
+    def broken(args, ctx):
+        ctx.db.execute(select(1).where(text("no_such_column = 1")))   # a real database error
+
+    monkeypatch.setitem(tools.TOOLS, "hold_slot", replace(tools.TOOLS["hold_slot"], recover=broken))
+    first = _crash_after_the_hold(salon, repair_already_died=True)
+    result = turn(salon, FakeModel(says("Sorry.")), "hello?", conversation_id=first.conversation_id)
+    repaired = stored(salon, first.conversation_id)[2][1]["results"][0]["result"]
+    assert repaired["error"] == "internal_error"            # fell back to "couldn't finish"
+    assert result.held_booking_id == first.held_booking_id  # the session still worked
+
+
+def test_a_give_up_repair_never_says_a_known_hold_failed(salon, monkeypatch):
+    from app.agent import tools
+
+    def db_error(ctx, booking_id):
+        ctx.db.execute(select(1).where(text("no_such_column = 1")))
+
+    monkeypatch.setattr(tools, "_current_status", db_error)
+    first = _crash_after_the_hold(salon, repair_already_died=True)
+    result = turn(salon, FakeModel(says("It may be held.")), "hello?",
+                  conversation_id=first.conversation_id)
+    repaired = stored(salon, first.conversation_id)[2][1]["results"][0]["result"]
+    assert repaired["status"] == "unknown"                  # not "couldn't finish"
+    assert result.held_booking_id == first.held_booking_id  # and the button agrees it exists
+
+
+def test_the_turn_ends_with_no_open_transaction(salon):
+    _held_conversation(salon)
+    assert not salon.db.in_transaction()
+
+
+def test_a_give_up_repair_finds_a_committed_release(salon):
+    first = _held_conversation(salon)
+    booking_id = first.held_booking_id
+    turn(salon, FakeModel(asks(("release_hold", {"booking_id": booking_id}, "call_R")),
+                          says("Released.")),
+         "never mind", conversation_id=first.conversation_id)
+    rows = salon.db.scalars(select(Message).where(Message.conversation_id == first.conversation_id)
+                            .order_by(Message.id)).all()
+    release_request = rows[-3]                               # the model's release_hold call
+    release_request.content = {**release_request.content, "repair_started": True}
+    for m in rows[-2:]:
+        salon.db.delete(m)
+    salon.db.commit()
+
+    turn(salon, FakeModel(says("It's released.")), "hello?", conversation_id=first.conversation_id)
+    repaired = [r for role, c in stored(salon, first.conversation_id) if role == "tool"
+                for r in c["results"]][-1]["result"]
+    assert repaired == {"booking_id": booking_id, "status": "released"}   # not "couldn't finish"
