@@ -46,7 +46,7 @@ Every time in the conversation is salon time (business.time_zone, an IANA name s
 - If a model tool call has no ID (Gemini's FunctionCall.id is optional), the loop generates a UUID and stores it with the call. The idempotency key (conversation_id + tool_call_id) never contains None; ToolContext refuses an empty or None conversation_id or tool_call_id as the backstop.
 - Tool errors go back to the model as {"error": <code>, "message": <plain text>}, with no tracebacks, SQL or other internal details.
 - Code that writes bookings locks the stylist's row (SELECT ... FOR NO KEY UPDATE, i.e. with_for_update(key_share=True)) before checking for overlaps. place_hold locks the customer's row the same way. Why not FOR UPDATE: NO KEY UPDATE still makes holds queue, but doesn't clash with the FOR KEY SHARE lock a foreign-key insert takes, which deadlocked two holds for one customer with different idempotency keys.
-- Every POST that creates something takes an Idempotency-Key header.
+- Every POST that creates something takes an Idempotency-Key header. Exception: /auth/signup and /auth/login. Their keys would have no customer to belong to, and a retry is already safe: a repeated sign-up answers 409 email_taken and the person logs in; a repeated login only starts another session.
 - Change the schema only through Alembic migrations.
 - Secrets live in .env, which is never committed.
 

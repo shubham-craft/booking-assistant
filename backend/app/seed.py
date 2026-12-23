@@ -11,6 +11,7 @@ from app.db.models import (
     Conversation,
     Customer,
     IdempotencyKey,
+    LoginSession,
     Message,
     Service,
     Staff,
@@ -18,7 +19,11 @@ from app.db.models import (
     TimeOff,
     WorkingHours,
 )
+from app.auth import hash_password
 from app.db.session import SessionLocal, engine
+
+# The password for every seeded account (Elena, Ava, Ben). Local only.
+DEV_PASSWORD = "maple-dev-password"
 
 
 def reset(db: Session) -> None:
@@ -29,6 +34,7 @@ def reset(db: Session) -> None:
     db.execute(delete(Message))         # points at conversations
     db.execute(delete(Conversation))    # points at customers and the business
     db.execute(delete(IdempotencyKey))  # points at customers
+    db.execute(delete(LoginSession))    # points at customers
     db.execute(delete(Booking))
     db.execute(delete(TimeOff))
     db.execute(delete(WorkingHours))
@@ -80,18 +86,21 @@ def seed(db: Session) -> None:
     db.add(StaffService(staff_id=bob.id, service_id=colour.id))
     db.add(StaffService(staff_id=bob.id, service_id=beard_trim.id))
 
+    # Every seeded account logs in with DEV_PASSWORD (local only: reset()
+    # refuses any database that isn't on this machine). Hashed once, reused.
+    dev_password_hash = hash_password(DEV_PASSWORD)
     owner = Customer(
         name="Elena Owner",
         email="elena@maplesalon.test",
         phone="+13035550101",
         role="owner",
-        password_hash="mock_hash_for_dev",
+        password_hash=dev_password_hash,
     )
     db.add(owner)
     customer_ava = Customer(
         name="Ava Customer",
         email="ava@maplesalon.test",
-        password_hash="mock_hash_for_dev",
+        password_hash=dev_password_hash,
     )
     db.add(customer_ava)
     customer_ben = Customer(
@@ -99,7 +108,7 @@ def seed(db: Session) -> None:
         email="ben@maplesalon.test",
         phone="+13035550102",
         role="customer",
-        password_hash="mock_hash_for_dev",
+        password_hash=dev_password_hash,
     )
     db.add(customer_ben)
 
@@ -187,7 +196,7 @@ def main() -> None:
         reset(db)
         seed(db)
         db.commit()
-    print("Seeded Maple Salon.")
+    print(f"Seeded Maple Salon. Log in as ava@maplesalon.test with {DEV_PASSWORD!r}.")
 
 
 if __name__ == "__main__":

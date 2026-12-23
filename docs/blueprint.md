@@ -200,6 +200,8 @@ Expired holds must stop blocking the slot. A constraint can't compare against th
 
 The same request can arrive twice: a double click, a phone retrying on a weak signal, or the model repeating a tool call. Every request that creates something carries an `Idempotency-Key` header, a random ID made by the caller. The server saves the key with its result, and a repeat gets the same result back instead of a second hold. It's your Maersk merge-by-key idea, applied to an API.
 
+The exception is `POST /auth/signup` and `POST /auth/login`. Their keys would have no customer to belong to, and a retry is already safe: a repeated sign-up answers 409 `email_taken` and the person logs in; a repeated login only starts another session.
+
 ### 5. Moving a booking in one step
 
 A reschedule holds the new slot, then confirms the new booking and cancels the old one in a single transaction. Both happen or neither does. If the new slot is taken at the last moment, the old booking stays exactly as it was.
@@ -216,7 +218,7 @@ The booking service speaks REST and JSON. The web page, the assistant's tools an
 
 | Method and path | Who calls it | What it does |
 | --- | --- | --- |
-| `POST /auth/register`, `POST /auth/login` | Customer | Create an account; log in and get a session cookie |
+| `POST /auth/signup`, `POST /auth/login` | Customer | Create an account; log in and get a session cookie |
 | `GET /services` | Anyone | Services with duration and price |
 | `GET /staff` | Anyone | Stylists and what each one offers |
 | `GET /availability` | Page, assistant | Free start times for a service in a time window |

@@ -14,6 +14,14 @@ class Settings(BaseSettings):
     )
 
     database_url: str
+    # Send the login cookie over HTTPS only. Browsers treat http://localhost as
+    # secure too, so this stays on in development; turn it off only if you run
+    # the app on a plain-http address that isn't localhost.
+    cookie_secure: bool = True
+    # How long a login lasts if the customer never logs out.
+    session_days: int = 7
 
 
-settings = Settings()
+# The values come from the environment and .env, which Pylance can't see, so it
+# wrongly reports database_url as a missing argument.
+settings = Settings()  # pyright: ignore[reportCallIssue]

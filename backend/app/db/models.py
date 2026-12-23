@@ -204,3 +204,22 @@ class Message(Base):
     role: Mapped[str] = mapped_column(String(10))
     content: Mapped[dict[str, Any]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class LoginSession(Base):
+    """One logged-in browser. Named LoginSession, not Session, so it can't be
+    confused with SQLAlchemy's database Session.
+
+    The browser holds a random token in a cookie; this table stores only a
+    sha256 hash of it. If this table ever leaked, the rows couldn't be used to
+    log in as anyone (the same idea as storing password hashes)."""
+
+    __tablename__ = "sessions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id"), index=True)
+    # Unique: every request looks a session up by this hash.
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    # Logging out deletes the row; a session nobody ends stops working here.
+    expires_at: Mapped[datetime] = mapped_column(index=True)
