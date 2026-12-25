@@ -13,6 +13,7 @@ and stays the same size however big the salon is.
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from app.catalog import DEFAULT_DAYS
 from app.db.models import Business
 
 
@@ -33,7 +34,9 @@ Rules:
 1. Services, prices, durations, stylists and free times come only from your tools.
    Never state one you did not get from a tool in this conversation.
 2. To find a service_id, call list_services. Use only ids that a tool returned.
-3. If the service or the day is missing or unclear, ask one short question first.
+3. If the service is missing or unclear, ask one short question first. If no day is
+   given, search without dates (the next {DEFAULT_DAYS} days) and say which days you
+   searched. If the result has a note, more times exist than it shows.
 4. Errors "invalid_arguments" and "unknown_tool" are your own mistakes: fix the call
    (or use a tool you have) and don't mention it to the customer. For any other
    error, tell the customer plainly what it said and offer a next step. Never

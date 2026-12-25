@@ -37,10 +37,12 @@ def install(app: FastAPI) -> None:
 
     @app.exception_handler(RequestValidationError)
     async def bad_request(request: Request, exc: RequestValidationError) -> JSONResponse:
-        # A body that doesn't match its model: missing field, wrong type, an
-        # extra field. 400 with the first problem, in plain words.
+        # A body or query string that doesn't match: missing field, wrong
+        # type, an extra field. 400 with the first problem, in plain words.
         first = exc.errors()[0]
-        where = ".".join(str(part) for part in first["loc"] if part != "body")
+        # loc is ("body", "password") or ("query", "service_id"): drop where it
+        # came from, keep the field's name.
+        where = ".".join(str(part) for part in first["loc"][1:])
         message = f"{where}: {first['msg']}" if where else first["msg"]
         return JSONResponse(error_body("invalid_request", message), status_code=400)
 

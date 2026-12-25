@@ -8,11 +8,12 @@ in as an argument: `customer: Customer = Depends(current_customer)` means
 from datetime import datetime, timezone
 
 from fastapi import Cookie, Depends
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.errors import ApiError
 from app.auth import customer_for_token
-from app.db.models import Customer
+from app.db.models import Business, Customer
 from app.db.session import get_db
 
 SESSION_COOKIE = "session"
@@ -22,6 +23,17 @@ def get_now() -> datetime:
     """The clock, as a dependency, so tests can set the time (the same injected
     "now" as everywhere else in the project)."""
     return datetime.now(timezone.utc)
+
+
+def current_business(db: Session = Depends(get_db)) -> Business:
+    """The salon this app serves. The blueprint has one business row; the tables
+    allow more, so every query still filters by business_id. When there is a
+    second salon, this is the one place that changes (to read it from the URL)."""
+    salons = db.scalars(select(Business).order_by(Business.id).limit(2)).all()
+    if len(salons) != 1:
+        # A setup problem, not the browser's: a 500, with the reason in the log.
+        raise RuntimeError(f"expected exactly one business row, found {len(salons)}")
+    return salons[0]
 
 
 def current_customer(

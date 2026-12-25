@@ -70,7 +70,9 @@ def test_one_day_is_earliest_first_capped_with_a_note(salon):
     # Sam 9:00-16:30 (31 starts) + Priya 10:00-17:30 (31 starts)
     assert result["total_found"] == 62
     assert len(result["slots"]) == MAX_SLOTS
-    assert "first 20 of 62" in result["note"]
+    assert "first 20 of 62. Free times from 2026-12-15T11:45 on" in result["note"]  # 20th shown
+    assert result["slots"][-1]["starts_at"] == "2026-12-15T11:45"
+    assert "not taken" in result["note"]
     assert result["slots"][0] == {"staff_id": salon.sam.id, "stylist": "Sam",
                                   "starts_at": "2026-12-15T09:00", "label": "Tue Dec 15, 9:00 AM"}
     assert result["service"] == "Haircut" and result["duration_minutes"] == 30
@@ -178,6 +180,7 @@ def test_a_second_salon_does_not_break_search(salon):
     ({"service_id": "{haircut}", "date_from": TUESDAY, "latest_start": "9:00"}, "latest_start"),
     ({"service_id": "{haircut}", "date_from": TUESDAY, "customer_id": 1}, "customer_id"),  # extra
     ({"service_id": "{haircut}", "date_from": "2026-12-13"}, "in the past"),
+    ({"service_id": "{haircut}", "date_to": WEDNESDAY}, "date_to needs a date_from"),
     ({"service_id": 999999, "date_from": TUESDAY}, "unknown service_id"),
     ({"service_id": "{perm}", "date_from": TUESDAY}, "unknown service_id"),   # inactive
     ({"service_id": "{haircut}", "date_from": TUESDAY, "staff_id": 999999}, "unknown staff_id"),
@@ -190,6 +193,17 @@ def test_bad_arguments_come_back_for_the_model_to_fix(salon, args, says):
     result = search(salon.ctx, **args)
     assert result["error"] == "invalid_arguments"
     assert says in result["message"]
+
+
+def test_no_day_searches_today_and_the_next_six_days(salon):
+    # "Any haircut slots?": the model leaves out both dates. Monday Dec 14 to
+    # Sunday Dec 20, so Tuesday and Wednesday's slots are found, not only
+    # today's (nobody works Mondays here, which used to give an empty answer).
+    result = search(salon.ctx, service_id=salon.haircut.id)
+    assert "error" not in result
+    assert result["searched"] == "2026-12-14 to 2026-12-20"
+    assert result["total_found"] > 0
+    assert {slot["starts_at"][:10] for slot in result["slots"]} <= {TUESDAY, WEDNESDAY}
 
 
 def test_fourteen_days_is_allowed(salon):
@@ -230,7 +244,7 @@ def test_schema_is_plain_json_schema():
     schema = SEARCH_AVAILABILITY.parameters
     assert schema is not None
     assert not _keys(schema) & {"anyOf", "title", "default"}
-    assert schema["required"] == ["service_id", "date_from"]
+    assert schema["required"] == ["service_id"]     # no dates: the next 7 days
     assert schema["additionalProperties"] is False
     assert "description" not in schema  # no Pydantic docstring leaking to the model
     assert all("description" in p for p in schema["properties"].values())

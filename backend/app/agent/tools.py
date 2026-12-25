@@ -22,7 +22,7 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -30,12 +30,15 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.availability import search_availability
+from app.catalog import (
+    DEFAULT_DAYS, MAX_DAYS, active_services, days_to_search, format_price, free_slots, local_text,
+    offers, own_service, own_stylist,
+)
 from app.booking import (
     ActiveHoldExists, BookingError, BookingNotFound, HoldResult, IdempotencyKeyReused,
     InvalidIdempotencyKey, SlotTaken, place_hold, release_hold,
 )
-from app.db.models import Booking, Business, IdempotencyKey, Service, Staff, StaffService
+from app.db.models import Booking, Business, IdempotencyKey, Service, Staff
 
 logger = logging.getLogger(__name__)
 
@@ -129,13 +132,6 @@ def json_schema_for(model: type[BaseModel]) -> dict[str, Any]:
     return simplify(model.model_json_schema())
 
 
-def format_price(cents: int) -> str:
-    """4550 -> "$45.50". Whole-number arithmetic only: no floats for money."""
-    assert cents >= 0, "prices are never negative (services.price_not_negative)"
-    dollars, rest = divmod(cents, 100)
-    return f"${dollars}.{rest:02d}"  # every salon is in US dollars for now
-
-
 # ---------------------------------------------------------------------------
 # Tool 1: list_services
 # ---------------------------------------------------------------------------
@@ -144,11 +140,7 @@ def run_list_services(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     if args:
         raise ToolInputError(f"list_services takes no arguments, got {sorted(args)}")
 
-    services = ctx.db.scalars(
-        select(Service)
-        .where(Service.business_id == ctx.business.id, Service.is_active)
-        .order_by(Service.name)
-    ).all()
+    services = active_services(ctx.db, ctx.business)   # the same menu as GET /services
 
     return {
         "services": [
@@ -184,7 +176,6 @@ LIST_SERVICES = ToolSpec(
 # Tool 2: search_availability
 # ---------------------------------------------------------------------------
 
-MAX_DAYS = 14   # the product rule; availability.py keeps a looser 15-day safety cap
 MAX_SLOTS = 20  # keep the result (and so the context sent back each round) small
 
 # Clock times are plain "HH:MM" strings, not Pydantic's time type: that type also
@@ -200,7 +191,12 @@ class SearchArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     service_id: int = Field(description="From list_services.")
-    date_from: date = Field(description="First day to search, YYYY-MM-DD, salon-local.")
+    date_from: date | None = Field(
+        default=None,
+        description=("First day to search, YYYY-MM-DD, salon-local. Leave out, with "
+                     f"date_to, when the customer names no day: that searches the next "
+                     f"{DEFAULT_DAYS} days."),
+    )
     date_to: date | None = Field(
         default=None,
         description="Last day to search, YYYY-MM-DD, inclusive. Leave out for one day.",
@@ -220,22 +216,12 @@ class SearchArgs(BaseModel):
 
     @model_validator(mode="after")
     def check_ranges(self) -> "SearchArgs":
-        last = self.date_to or self.date_from
-        if last < self.date_from:
-            raise ValueError("date_to is before date_from")
-        if (last - self.date_from).days + 1 > MAX_DAYS:
-            raise ValueError(f"search at most {MAX_DAYS} days at a time")
+        # The date checks need today, so they're in days_to_search (catalog.py).
         # Zero-padded HH:MM strings sort like the times they name.
         if (self.earliest_start and self.latest_start
                 and self.latest_start < self.earliest_start):
             raise ValueError("latest_start is before earliest_start")
         return self
-
-
-def _local_text(local: datetime) -> str:
-    """"2026-12-15T09:00": salon-local, no offset (CLAUDE.md). The tool that
-    receives it back attaches the salon's zone itself."""
-    return f"{local:%Y-%m-%dT%H:%M}"
 
 
 def _slot_label(local: datetime) -> str:
@@ -247,8 +233,8 @@ def _slot_label(local: datetime) -> str:
 def _own_service(ctx: ToolContext, service_id: int) -> Service:
     """This salon's active service, or a ToolInputError. Another salon's service
     must look exactly like a missing one."""
-    service = ctx.db.get(Service, service_id)
-    if service is None or service.business_id != ctx.business.id or not service.is_active:
+    service = own_service(ctx.db, ctx.business, service_id)
+    if service is None:
         raise ToolInputError(f"unknown service_id {service_id}; call list_services")
     return service
 
@@ -257,10 +243,10 @@ def _own_staff_for(ctx: ToolContext, staff_id: int, service: Service, hint: str)
     """This salon's active stylist who offers the service, or a ToolInputError.
     Without the StaffService check, a stylist who doesn't do the service would
     give an empty search ("nothing is free") or a confusing hold refusal."""
-    staff = ctx.db.get(Staff, staff_id)
-    if staff is None or staff.business_id != ctx.business.id or not staff.is_active:
+    staff = own_stylist(ctx.db, ctx.business, staff_id)
+    if staff is None:
         raise ToolInputError(f"unknown staff_id {staff_id}; {hint}")
-    if ctx.db.get(StaffService, (staff_id, service.id)) is None:
+    if not offers(ctx.db, staff, service):
         raise ToolInputError(f"{staff.name} doesn't offer {service.name}; {hint}")
     return staff
 
@@ -268,52 +254,51 @@ def _own_staff_for(ctx: ToolContext, staff_id: int, service: Service, hint: str)
 def run_search_availability(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     a = parse_args(SearchArgs, args)
     tz = ZoneInfo(ctx.business.time_zone)
-    date_to = a.date_to or a.date_from
 
     # Checks that need the server's data. Each one is the model's mistake, so it
     # gets a ToolInputError (fix and retry), not a refusal for the customer.
     today = ctx.now.astimezone(tz).date()
-    if date_to < today:
-        raise ToolInputError(f"those dates are in the past; today is {today.isoformat()}")
+    try:
+        first_day, last_day = days_to_search(a.date_from, a.date_to, today)
+    except ValueError as e:
+        raise ToolInputError(str(e)) from None
 
     service = _own_service(ctx, a.service_id)
     if a.staff_id is not None:
         _own_staff_for(ctx, a.staff_id, service, hint="search without staff_id")
 
-    # Whole local days: midnight on date_from to midnight after date_to.
-    # The time-of-day limits are applied per day below, so "after 5" means
-    # after 5 on every day in the range, not just the first.
-    window_start = datetime.combine(a.date_from, time(0), tz)
-    window_end = datetime.combine(date_to + timedelta(days=1), time(0), tz)
-    slots = search_availability(
-        ctx.db, a.service_id, window_start, window_end, staff_id=a.staff_id, now=ctx.now
-    )
+    # The same search as GET /availability (catalog.py).
+    slots = free_slots(ctx.db, ctx.business, service, first_day, last_day, ctx.now,
+                       staff_id=a.staff_id, earliest_start=a.earliest_start,
+                       latest_start=a.latest_start)
 
     found = []
     for slot in slots:
         local = slot.starts_at.astimezone(tz)
-        clock = f"{local:%H:%M}"  # same form as the limits, so strings compare correctly
-        if a.earliest_start and clock < a.earliest_start:
-            continue
-        if a.latest_start and clock > a.latest_start:
-            continue
         found.append({
             "staff_id": slot.staff_id,
             "stylist": slot.staff_name,
             # What the model copies into place_hold later.
-            "starts_at": _local_text(local),
+            "starts_at": local_text(local, tz),     # the same text as GET /availability
             "label": _slot_label(local),
         })
 
     result: ToolResult = {
         "service": service.name,
+        # Which days were searched, so the model can say so ("nothing this week").
+        "searched": f"{first_day.isoformat()} to {last_day.isoformat()}",
         "duration_minutes": service.duration_minutes,
         "slots": found[:MAX_SLOTS],
         "total_found": len(found),
     }
     if len(found) > MAX_SLOTS:
-        result["note"] = (f"Showing the first {MAX_SLOTS} of {len(found)}. "
-                          "Narrow the days or times to see others.")
+        # Exact even when two stylists share the cut-off time and only one of
+        # them made the list: "from 11:45 on", not "up to 11:45".
+        last_shown = found[MAX_SLOTS - 1]["starts_at"]
+        result["note"] = (f"Showing the first {MAX_SLOTS} of {len(found)}. Free times from "
+                          f"{last_shown} on may be missing from this list: they are not shown, "
+                          "not taken, so don't say they're full. Narrow the days or times to "
+                          "see them.")
     return result
 
 
@@ -322,7 +307,8 @@ SEARCH_AVAILABILITY = ToolSpec(
     description=(
         "Find free start times for one service at this salon, earliest first, in "
         "salon-local time. Needs a service_id from list_services. Search one day "
-        f"or a range of up to {MAX_DAYS} days; use earliest_start and latest_start "
+        f"or a range of up to {MAX_DAYS} days. If the customer names no day, leave "
+        f"out both dates to search the next {DEFAULT_DAYS} days. Use earliest_start and latest_start "
         "for requests like 'after 5' or 'mornings'. Each slot has a staff_id, the "
         "stylist's name, a starts_at (salon-local) and a label to show the customer. Offer "
         "only slots this tool returned. An empty list means nothing is free in that "
@@ -401,7 +387,7 @@ def hold_reply(ctx: ToolContext, result: HoldResult, service_name: str,
         "status": status,
         "service": service_name,
         "stylist": stylist,
-        "starts_at": _local_text(start),
+        "starts_at": local_text(start, tz),
         "label": _slot_label(start),
         "price": format_price(result.price_cents),
     }

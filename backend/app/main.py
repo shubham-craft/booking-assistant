@@ -1,10 +1,12 @@
 from fastapi import FastAPI
 
-from app.api import accounts, errors
+from app.api import accounts, bookings, errors, salon
 
 app = FastAPI(title="Booking assistant")
 errors.install(app)          # one error shape: {"error": {"code", "message"}}
 app.include_router(accounts.router)
+app.include_router(salon.router)
+app.include_router(bookings.router)
 
 
 @app.get("/health")
