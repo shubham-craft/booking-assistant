@@ -19,7 +19,6 @@ commit their own work (place_hold together with its idempotency key).
 """
 
 import logging
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -31,12 +30,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.catalog import (
-    DEFAULT_DAYS, MAX_DAYS, active_services, days_to_search, format_price, free_slots, local_text,
-    offers, own_service, own_stylist,
+    DEFAULT_DAYS, LOCAL_DATETIME, MAX_DAYS, active_services, days_to_search, format_price,
+    free_slots, local_text, offers, own_service, own_stylist, parse_local,
 )
 from app.booking import (
     ActiveHoldExists, BookingError, BookingNotFound, HoldResult, IdempotencyKeyReused,
-    InvalidIdempotencyKey, SlotTaken, place_hold, release_hold,
+    InvalidIdempotencyKey, already_answered, place_hold, release_hold,
 )
 from app.db.models import Booking, Business, IdempotencyKey, Service, Staff
 
@@ -323,11 +322,6 @@ SEARCH_AVAILABILITY = ToolSpec(
 # Tool 3: hold_slot
 # ---------------------------------------------------------------------------
 
-# "2026-12-22T17:30": exactly the starts_at that search_availability returns.
-# No offset: the zone is attached here, from the salon (CLAUDE.md).
-LOCAL_DATETIME = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]$"
-
-
 class HoldArgs(BaseModel):
     # A comment, not a docstring (it would reach the schema). extra="forbid":
     # there is no way to pass a customer_id or a key.
@@ -410,17 +404,24 @@ def _short_hold_reply(ctx: ToolContext, result: HoldResult) -> ToolResult:
 
 def run_hold_slot(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     a = parse_args(HoldArgs, args)
-    service = _own_service(ctx, a.service_id)
-    staff = _own_staff_for(ctx, a.staff_id, service, hint="use a slot from search_availability")
+    # On a retry, skip the checks and let place_hold give the first answer back,
+    # even if the stylist was deactivated since (booking.already_answered).
+    # The names are still needed for the reply, so read the rows as they are.
+    service = staff = None
+    if already_answered(ctx.db, ctx.customer_id, hold_key(ctx)):
+        service, staff = ctx.db.get(Service, a.service_id), ctx.db.get(Staff, a.staff_id)
+    if service is None or staff is None:
+        service = _own_service(ctx, a.service_id)
+        staff = _own_staff_for(ctx, a.staff_id, service, hint="use a slot from search_availability")
     # Read now: after place_hold commits, these objects are expired and reading
     # them would cost a query (and could fail) after the hold already exists.
     service_name, stylist = service.name, staff.name
 
     try:
-        local = datetime.fromisoformat(a.starts_at)   # the pattern passed; "02-30" can still fail
-    except ValueError:
-        raise ToolInputError(f"starts_at {a.starts_at!r} is not a real date and time") from None
-    starts_at = local.replace(tzinfo=ZoneInfo(ctx.business.time_zone))  # the zone is attached HERE
+        # The zone is attached HERE (catalog.py), the same way as POST /holds.
+        starts_at = parse_local(a.starts_at, ZoneInfo(ctx.business.time_zone))
+    except ValueError as e:
+        raise ToolInputError(f"starts_at: {e}") from None
 
     # Errors from here (SlotUnavailable, ActiveHoldExists, ...) happen before
     # anything commits: place_hold rolls back, and run_tool reports them.
@@ -559,19 +560,11 @@ TOOLS: dict[str, ToolSpec] = {
 }
 
 
-def _error_code(error: BookingError) -> str:
-    """SlotUnavailable -> "slot_unavailable", ActiveHoldExists -> "active_hold_exists".
-    SlotTaken (the database rule caught it) means the same thing to the model as
-    SlotUnavailable, so it gets the same code."""
-    if isinstance(error, SlotTaken):
-        return "slot_unavailable"
-    return re.sub(r"(?<!^)(?=[A-Z])", "_", type(error).__name__).lower()
-
-
 def booking_error_result(error: BookingError, ctx: ToolContext) -> ToolResult:
     """A refusal from booking.py, as a code and a true message for the model.
     The messages are written for customers (booking.py), so they're safe to pass on."""
-    result: ToolResult = {"error": _error_code(error), "message": str(error)}
+    # The same code the API sends (BookingError.code in booking.py).
+    result: ToolResult = {"error": error.code, "message": str(error)}
     if isinstance(error, ActiveHoldExists):
         if error.booking_id is not None and error.starts_at is not None \
                 and error.hold_expires_at is not None:

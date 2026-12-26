@@ -40,6 +40,10 @@ def install(app: FastAPI) -> None:
         # A body or query string that doesn't match: missing field, wrong
         # type, an extra field. 400 with the first problem, in plain words.
         first = exc.errors()[0]
+        if first["type"] == "json_invalid":
+            # Its loc is ("body", <character position>): no field to name.
+            return JSONResponse(error_body("invalid_request", "The body is not valid JSON."),
+                                status_code=400)
         # loc is ("body", "password") or ("query", "service_id"): drop where it
         # came from, keep the field's name.
         where = ".".join(str(part) for part in first["loc"][1:])

@@ -23,6 +23,7 @@ Every time is converted to UTC as it enters, like availability.py.
 """
 
 import hashlib
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -38,9 +39,20 @@ from app.db.models import Booking, Business, Customer, IdempotencyKey, Service, 
 
 class BookingError(Exception):
     """Base for every refusal in this file. Each subclass names the HTTP status the
-    API returns for it, so the API layer can map them all in one place."""
+    API returns for it, so the API layer can map them all in one place. The
+    messages are written for customers, so the API and the tools pass them on."""
 
     status_code: int = 409
+
+    @property
+    def code(self) -> str:
+        """The class name in snake case: HoldExpired -> "hold_expired". The API and
+        the chat tools both send it, so the page and the model see the same codes."""
+        if isinstance(self, SlotTaken):
+            # The database rule caught it, not the checks: the same thing to the
+            # customer as SlotUnavailable, so the same code.
+            return "slot_unavailable"
+        return re.sub(r"(?<!^)(?=[A-Z])", "_", type(self).__name__).lower()
 
 
 class SlotUnavailable(BookingError):
@@ -73,7 +85,20 @@ class ActiveHoldExists(BookingError):
         self.booking_id = booking_id
         self.starts_at = starts_at
         self.hold_expires_at = hold_expires_at
-        super().__init__("Customer already has an active hold.")
+        super().__init__("You already hold another slot. Confirm it or release it first.")
+
+
+def already_answered(db: Session, customer_id: int, idempotency_key: str) -> bool:
+    """Has this key already been answered? One primary-key read.
+
+    Callers check things before place_hold (the service is still offered, the
+    stylist is still active). On a retry those checks must not run: if the
+    stylist was deactivated a minute after the hold, the retry should still get
+    its hold back (step 1a below), not a 404. So callers skip their checks when
+    this is True and let place_hold replay the answer, or refuse a different
+    request with the same key (IdempotencyKeyReused)."""
+    row = db.get(IdempotencyKey, (customer_id, idempotency_key))
+    return row is not None and row.response is not None
 
 
 class IdempotencyKeyReused(BookingError):

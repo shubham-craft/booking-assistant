@@ -8,7 +8,8 @@ No web code and no tool code here: each caller turns a problem into its own
 kind of error (a ToolInputError for the model, an ApiError for the browser).
 """
 
-from datetime import date, datetime, time, timedelta
+import re
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -33,6 +34,41 @@ def local_text(moment: datetime, tz: ZoneInfo) -> str:
     model (CLAUDE.md, time handling). Whoever sends one back gets the salon's
     zone attached by the server, so nobody outside it does time-zone math."""
     return f"{moment.astimezone(tz):%Y-%m-%dT%H:%M}"
+
+
+# What local_text writes, and the only form a slot time is accepted back in.
+LOCAL_DATETIME = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]$"
+
+
+def parse_local(text: str, tz: ZoneInfo) -> datetime:
+    """"2026-12-29T10:00" back to an exact moment, by attaching the salon's zone.
+
+    The opposite of local_text, used by the chat's hold tool and POST /holds.
+    Raises ValueError, in words a person or the model can act on, for:
+    - anything else: an offset ("...-07:00"), seconds, "Tue 5:30 PM"
+    - a date that doesn't exist ("2026-02-30T10:00")
+    - a clock time the salon's day skips (spring forward: 2:30 AM on
+      Mar 14, 2027) or has twice (fall back: 1:30 AM on Nov 7, 2027).
+      For those, the text alone can't say which moment is meant, and a wrong
+      guess books the wrong hour, so we refuse instead of guessing.
+      A business open in those night hours would see such slots in
+      availability and be unable to hold them; a salon never is.
+    """
+    if not re.fullmatch(LOCAL_DATETIME, text):
+        raise ValueError(f"{text!r} is not a salon time like 2026-12-29T10:00 (no offset)")
+    try:
+        naive = datetime.fromisoformat(text)    # "02-30" passes the pattern and fails here
+    except ValueError:
+        raise ValueError(f"{text!r} is not a real date and time") from None
+    first, second = naive.replace(tzinfo=tz, fold=0), naive.replace(tzinfo=tz, fold=1)
+    if first.utcoffset() != second.utcoffset():
+        # The clocks change within this hour. A real time comes back unchanged
+        # from UTC; a skipped one doesn't (2:30 comes back as 3:30).
+        back = first.astimezone(timezone.utc).astimezone(tz).replace(tzinfo=None)
+        if back != naive:
+            raise ValueError(f"{text} doesn't exist in salon time: the clocks skip that hour")
+        raise ValueError(f"{text} happens twice in salon time: the clocks go back that night")
+    return first
 
 
 def active_services(db: Session, business: Business) -> list[Service]:

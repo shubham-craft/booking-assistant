@@ -265,6 +265,14 @@ def test_logging_out_ends_only_this_session(client, db, ava):
 
 # --- the one error shape, for FastAPI's own errors too ---------------------------------
 
+def test_a_body_that_isnt_json_says_so(client):
+    response = client.post("/auth/login", content='{"email": "a@b.c",',
+                           headers={"Content-Type": "application/json"})
+    assert response.status_code == 400
+    assert response.json() == {"error": {"code": "invalid_request",
+                                         "message": "The body is not valid JSON."}}
+
+
 def test_an_unknown_path_and_a_wrong_method_use_the_one_error_shape(client):
     response = client.get("/no-such-page")
     assert response.status_code == 404

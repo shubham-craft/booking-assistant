@@ -84,7 +84,7 @@ Three principles hold it together:
 def place_hold(db: Session, customer_id: int, service_id: int, staff_id: int,
                start: datetime, idempotency_key: str) -> Booking: ...
 
-# app/api/holds.py       the web API calls place_hold
+# app/api/bookings.py    the web API calls place_hold
 # app/agent/tools.py     the assistant's hold_slot tool calls place_hold
 # mcp_server/server.py   the MCP tool calls the API, which calls place_hold
 ```
@@ -193,8 +193,9 @@ Expired holds must stop blocking the slot. A constraint can't compare against th
 
 - **Store UTC, show local.** Every timestamp is `timestamptz`; the page converts to the salon's time zone for display.
 - **Never add a fixed offset.** Working hours are local clock times (9:00 to 17:00 in `America/Denver`). Convert them date by date with Python's `zoneinfo`. Denver moved from UTC−6 to UTC−7 on November 1, 2026, so a hard-coded offset would shift every slot after that date by an hour.
-- **Odd days exist.** On March 14, 2027, 2:00 to 3:00 AM won't exist in Denver; on a fall-back day, 1:00 to 2:00 AM happens twice. Salon hours rarely touch those times, but your slot generator must not crash on them, and a test should prove it.
+- **Odd days exist.** On March 14, 2027, 2:00 to 3:00 AM won't exist in Denver; on November 7, 2027, a fall-back day, 1:00 to 2:00 AM happens twice. Salon hours rarely touch those times, but your slot generator must not crash on them, and a test should prove it. When a slot time comes back as text (`parse_local` in `app/catalog.py`), a skipped time or one that happens twice is refused rather than guessed. The text alone can't say which moment is meant, and a wrong guess books the wrong hour.
 - **The model needs the date.** Put today's date, the current time and the salon's time zone into the assistant's instructions, or "next Tuesday" is a guess. Tools take salon-local text with no offset: dates as `2026-11-24`, clock times as `17:00`, a slot as `2026-11-24T17:30`. The tool wrapper attaches the salon's zone, so the model never does zone or DST maths, and a time with an offset is refused as `invalid_arguments`.
+- **The page follows the same rule.** `GET /availability` sends `starts_at` as salon-local text, and the page sends it back unchanged to `POST /holds`. The page never passes it through `new Date(...)`, which would read it in the visitor's own time zone. `POST /holds` attaches the zone with the same `parse_local` as the hold tool, and refuses a time with an offset (`400`). It doesn't convert one.
 
 ### 4. Double clicks and retries
 
@@ -222,70 +223,92 @@ The booking service speaks REST and JSON. The web page, the assistant's tools an
 | `GET /services` | Anyone | Services with duration and price |
 | `GET /staff` | Anyone | Stylists and what each one offers |
 | `GET /availability` | Page, assistant | Free start times for a service in a time window |
-| `POST /holds` | Page, assistant | Hold a slot for 5 minutes; can name a booking it replaces |
-| `POST /bookings/{id}/confirm` | The customer's button only | Turn a hold into a booking; if it replaces one, cancel the old one in the same transaction |
-| `POST /bookings/{id}/cancel` | Customer | Cancel a booking or release a hold |
+| `POST /holds` | Page, assistant | Hold a slot for 5 minutes. Takes salon-local text with no offset and needs an `Idempotency-Key`. Later (move): can name a booking it replaces |
+| `POST /bookings/{id}/confirm` | The customer's button only | Turn a hold into a booking. Later (move): if it replaces one, cancel the old one in the same transaction |
+| `POST /bookings/{id}/cancel` | Customer | Cancel a confirmed booking, outside the cancellation cutoff |
+| `POST /bookings/{id}/release` | Customer | Give up a hold before confirming it |
 | `GET /me/bookings` | Page, assistant | The signed-in customer's upcoming bookings |
 | `PUT /staff/{id}/hours`, `POST /staff/{id}/time-off` | Owner | Set working hours and time off |
 | `GET /schedule?date=` | Owner | One day's bookings |
 | `POST /chat` | Chat page | Send a message; the reply streams back as it's written |
 
-Every endpoint takes the customer's identity from the session, never from the request body. That matters most for the assistant: the model never gets to say whose booking to change.
+Every endpoint takes the customer's identity from the session, never from the request body. That matters most for the assistant: the model never gets to say whose booking to change. No path, query or body carries a customer id, and `POST /holds` refuses unknown fields, so a `customer_id` in the body is a `400`.
+
+Cancel and release are separate endpoints on purpose. One endpoint for both would have to read the status and then choose what to do, and the status can change in between (a hold can be confirmed, or expire). Each endpoint is one conditional update, and the wrong one answers `409 booking_not_changeable`.
+
+Confirm, cancel and release take no `Idempotency-Key`. They change a booking that already exists, and repeating them is safe: confirming twice, cancelling twice and releasing twice all answer `200`. Releasing a hold that has already run out also answers `200`, because the slot is free either way.
 
 ### One request and its answers
 
 Finding free times:
 
 ```http
-GET /availability?service_id=1&from=2026-11-24T17:00:00-07:00&to=2026-11-24T21:00:00-07:00
+GET /availability?service_id=1&date_from=2026-11-24
 ```
+
+`date_from` and `date_to` are salon-local days. With only `date_from`, it searches that one day. With neither, it searches the next few days. `staff_id` is optional.
 
 ```json
-{"slots": [
-  {"staff_id": 2, "staff": "Sam", "start": "2026-11-24T17:30:00-07:00"},
-  {"staff_id": 3, "staff": "Ana", "start": "2026-11-24T18:15:00-07:00"}
-]}
+{
+  "service": {"id": 1, "name": "Haircut", "duration_minutes": 30, "price_cents": 2500, "price": "$25.00"},
+  "date_from": "2026-11-24",
+  "date_to": "2026-11-24",
+  "slots": [
+    {"staff_id": 2, "stylist": "Sam", "starts_at": "2026-11-24T17:30", "ends_at": "2026-11-24T18:00"},
+    {"staff_id": 3, "stylist": "Ana", "starts_at": "2026-11-24T18:15", "ends_at": "2026-11-24T18:45"}
+  ]
+}
 ```
 
-Holding one:
+Holding one, with `starts_at` copied unchanged from a slot:
 
 ```http
 POST /holds
 Idempotency-Key: 7f3c2a90-1b7e-4c55-9d1e-2b8f0e6a4c11
 Content-Type: application/json
 
-{"service_id": 1, "staff_id": 2, "start": "2026-11-24T17:30:00-07:00"}
+{"service_id": 1, "staff_id": 2, "starts_at": "2026-11-24T17:30"}
 ```
 
 If it worked (`201 Created`):
 
 ```json
 {
-  "booking_id": 103,
-  "status": "held",
+  "id": 103,
   "service": "Haircut",
-  "staff": "Sam",
-  "start": "2026-11-24T17:30:00-07:00",
-  "end": "2026-11-24T18:00:00-07:00",
-  "price_cents": 2500,
-  "hold_expires_at": "2026-11-19T03:15:00Z"
+  "stylist": "Sam",
+  "starts_at": "2026-11-24T17:30",
+  "ends_at": "2026-11-24T18:00",
+  "status": "held",
+  "price": "$25.00",
+  "hold_expires_at": "2026-11-19T20:15",
+  "hold_seconds_left": 300
 }
 ```
 
-If someone got there first (`409 Conflict`):
+Every booking goes out in this one shape: from `POST /holds`, from confirm, cancel and release, and in `GET /me/bookings` (as `{"bookings": [...]}`). All times are salon-local text. `hold_expires_at` is a label, rounded down to the minute. For a countdown, use `hold_seconds_left`. Both are `null` unless the booking is a live hold.
+
+`status` is `held`, `confirmed` or `cancelled`. The actions can also answer `released`, or `expired` for a hold whose 5 minutes are up. The row may still say `held` until the cleanup job runs, but the API reports what is true now.
+
+A retry with the same `Idempotency-Key` gets the same booking back, with `201` again, and its status as it is by then. If the first attempt's hold was confirmed meanwhile, the retry says `confirmed`. If it ran out, the retry says `expired`. So the page reads `status`, not only the status code. The same key with a different slot is `422 idempotency_key_reused`.
+
+If the slot isn't free (`409 Conflict`):
 
 ```json
-{"error": "slot_taken", "message": "That time was just booked. Try another slot."}
+{"error": {"code": "slot_unavailable", "message": "That slot isn't available."}}
 ```
+
+Every error has this shape. React reads `error.code` to decide what to do and shows `error.message`. The codes come from the error classes in `app/booking.py`, so the chat tools send the model the same codes, in their flat `{"error": <code>, "message": ...}` form. If the database's rule catches a double booking that the checks missed, the answer is still `slot_unavailable`.
 
 | Status | When |
 | --- | --- |
-| `200` / `201` | It worked |
-| `400` | Bad input, such as a time without a time-zone offset |
-| `401` / `403` | Not logged in, or not your booking |
-| `404` | No such booking, service or stylist |
-| `409` | Slot taken, or the hold already expired |
-| `422` | The body doesn't match the expected shape (FastAPI checks this for you) |
+| `200` / `201` | It worked. `201` for `POST /holds`, including a retry with the same key |
+| `400` | Bad input: invalid JSON, a missing or extra field (such as `customer_id`), no `Idempotency-Key` on `POST /holds`, or a `starts_at` that isn't salon-local text like `2026-11-24T17:30`. That covers an offset, seconds, a date that doesn't exist, and a time the clocks skip or repeat |
+| `401` | Not logged in (`not_logged_in`) |
+| `403` | Logged in, but not the owner (owner endpoints) |
+| `404` | No such booking, service or stylist. Someone else's booking gets the same `404` as a missing one, so booking ids can't be probed |
+| `409` | `slot_unavailable` (taken, outside hours, in the past), `active_hold_exists` (the message names the other hold), `hold_expired`, `too_late_to_cancel`, `booking_not_changeable` (for example, cancel on a hold or release on a confirmed booking) |
+| `422` | `idempotency_key_reused`: the same key arrived with a different request |
 
 FastAPI builds interactive docs at `/docs` straight from your code, so you can try every endpoint in the browser before any page exists.
 
@@ -517,16 +540,18 @@ HEADERS = {"Authorization": f"Bearer {os.environ['BOOKING_API_TOKEN']}"}
 mcp = MCPServer("Maple Salon bookings")
 
 @mcp.tool()
-def search_availability(service_id: int, start: str, end: str) -> dict:
-    """Find free start times for a service. Times are ISO 8601 with an offset."""
+def search_availability(service_id: int, date_from: str, date_to: str | None = None) -> dict:
+    """Find free start times for a service. Dates are salon-local days like
+    2026-11-24; each slot's starts_at is salon-local text with no offset."""
     r = httpx.get(f"{API}/availability", headers=HEADERS,
-                  params={"service_id": service_id, "from": start, "to": end})
+                  params={"service_id": service_id, "date_from": date_from, "date_to": date_to})
     r.raise_for_status()
     return r.json()
 
 @mcp.tool()
-def hold_slot(service_id: int, staff_id: int, start: str) -> dict:
-    """Hold a slot for 5 minutes. Returns a link where the customer confirms it."""
+def hold_slot(service_id: int, staff_id: int, starts_at: str) -> dict:
+    """Hold a slot for 5 minutes. starts_at is a slot's salon-local text with no
+    offset (2026-11-24T17:30), copied exactly. Returns a link where the customer confirms it."""
     ...
 
 if __name__ == "__main__":

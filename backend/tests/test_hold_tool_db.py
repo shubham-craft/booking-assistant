@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
 
 from app.agent import tools
@@ -99,6 +99,22 @@ def test_the_same_call_again_replays_and_reports_the_current_status(salon):
     assert again["booking_id"] == first["booking_id"]
     assert again["status"] == "held" and "earlier attempt" in again["note"]
     assert len(bookings(salon, salon.ava)) == 1           # still one booking
+
+
+@pytest.mark.parametrize("change", ["deactivate the stylist", "retire the service", "unlink"])
+def test_a_replay_gets_its_hold_back_even_after_the_salon_changed(salon, change):
+    # The checks before place_hold are skipped on a retry (already_answered),
+    # or the model would get "unknown staff_id" for a hold it already has.
+    first = hold(salon)
+    if change == "deactivate the stylist":
+        salon.sam.is_active = False
+    elif change == "retire the service":
+        salon.haircut.is_active = False
+    else:
+        salon.db.execute(delete(StaffService).where(StaffService.staff_id == salon.sam.id))
+    salon.db.commit()
+    again = hold(salon)
+    assert again["booking_id"] == first["booking_id"] and again["status"] == "held"
 
 
 def test_a_late_replay_says_expired_not_held(salon):
@@ -223,6 +239,8 @@ def test_key_errors_are_ours_and_reported_as_internal(salon, monkeypatch):
     ({"starts_at": "2026-12-15T17:30:00-07:00"}, "starts_at"),   # an offset
     ({"starts_at": "Tue 5:30 PM"}, "starts_at"),
     ({"starts_at": "2026-02-30T17:30"}, "not a real date"),      # passes the pattern
+    ({"starts_at": "2027-11-07T01:30"}, "happens twice"),        # fall back: refused, not guessed
+    ({"starts_at": "2027-03-14T02:30"}, "doesn't exist"),        # spring forward: skipped
     ({"service_id": 999999}, "unknown service_id"),
     ({"staff_id": 999999}, "unknown staff_id"),
     ({"staff_id": "{lee}"}, "Lee doesn't offer Haircut"),
