@@ -37,13 +37,14 @@ from app.agent.loop import (
 )
 from app.agent.tools import live_hold_id
 from app.api.bookings import BookingOut, describe_booking
-from app.api.deps import current_business, current_customer, get_now
+from app.api.deps import current_business, current_customer, get_now, limit
 from app.api.errors import ApiError
 from app.booking import InvalidIdempotencyKey, check_key
 from app.catalog import local_text
 from app.config import settings
 from app.db.models import Business, Conversation, Customer, Message
 from app.db.session import get_db
+from app.ratelimit import MESSAGES_PER_CUSTOMER
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -70,6 +71,11 @@ def get_model_client() -> ModelClient | None:
 
 # --- one turn at a time per conversation ------------------------------------------
 
+def lock_key(conversation_id: uuid.UUID) -> int:
+    """A conversation's advisory lock number: the first 8 bytes of its UUID."""
+    return int.from_bytes(conversation_id.bytes[:8], "big", signed=True)
+
+
 @contextmanager
 def conversation_lock(db: Session, conversation_id: uuid.UUID) -> Iterator[bool]:
     """Try to take this conversation's lock; yields True if we got it.
@@ -87,8 +93,7 @@ def conversation_lock(db: Session, conversation_id: uuid.UUID) -> Iterator[bool]
     plenty for one salon, and the number to raise first if that changes."""
     bind = db.get_bind()
     engine: Engine = bind if isinstance(bind, Engine) else bind.engine
-    # Advisory locks take one 64-bit number: the first 8 bytes of the UUID.
-    key = int.from_bytes(conversation_id.bytes[:8], "big", signed=True)
+    key = lock_key(conversation_id)       # one 64-bit number per conversation
     conn = engine.connect()
     got = False
     try:
@@ -209,6 +214,13 @@ def send_message(conversation_id: str, body: MessageIn,
         if client is None:
             raise ApiError(503, "assistant_unavailable",
                            "The assistant isn't set up on this server.")
+        # Each turn costs a model call, so the limit counts here, once we know
+        # one will run. Not earlier: a retry that gets its stored reply (above)
+        # or a 409 while the first attempt runs costs nothing, and must never be
+        # refused, or a retry wouldn't always get its answer. Per customer, not
+        # per conversation, so new conversations don't get around it. Inside the
+        # lock, after reads only, so hit()'s commit commits nothing else.
+        limit(db, MESSAGES_PER_CUSTOMER, str(customer.id), now)
         try:
             if first is None:
                 result = run_turn(db, client, business, customer.id, body.text,

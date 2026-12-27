@@ -42,6 +42,16 @@ def _ensure_database_exists(url_string: str) -> None:
     admin.dispose()
 
 
+@pytest.fixture(autouse=True, scope="session")
+def no_background_jobs():
+    """Tests never start the cleanup thread, whatever .env says. Every test
+    client starts the app; with CLEANUP_EVERY_SECONDS=60 in .env, each would
+    start a thread pointed at the DEV database, not booking_test. Only timing
+    kept it from running before. The job's own tests call it directly."""
+    from app.config import settings
+    settings.cleanup_every_seconds = 0
+
+
 @pytest.fixture(scope="session")
 def engine():
     """One engine for the whole test run, with a freshly built schema."""

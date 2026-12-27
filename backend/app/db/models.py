@@ -171,6 +171,22 @@ class IdempotencyKey(Base):
     created_at: Mapped[datetime] = mapped_column(server_default=func.now(), index=True)
 
 
+class RateLimitCount(Base):
+    """How many attempts one caller made in one time window (app/ratelimit.py).
+
+    In the database, not in memory, so the limit holds across every server
+    process: with three processes, an in-memory counter would allow three times
+    the limit. Old windows are deleted by the cleanup job."""
+
+    __tablename__ = "rate_limit_counts"
+
+    # sha256 of "<limit name>:<who>" (an email, an IP, a customer id), so the
+    # table holds no emails or addresses in plain text.
+    bucket: Mapped[str] = mapped_column(String(64), primary_key=True)
+    window_start: Mapped[datetime] = mapped_column(primary_key=True, index=True)
+    count: Mapped[int]
+
+
 class Conversation(Base):
     """One chat between a customer and one salon's assistant."""
 

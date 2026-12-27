@@ -17,6 +17,7 @@ from app.api import chat
 from app.api.chat import get_model_client
 from app.db.models import Booking, Conversation, Message
 from app.main import app
+from app.ratelimit import Limit
 from test_loop_db import FakeModel, asks, says, every_script_used_up  # noqa: F401  (fixture)
 from test_read_api import NOW, client, log_in, salon  # noqa: F401  (fixtures)
 
@@ -250,11 +251,52 @@ def test_a_new_message_after_a_dead_turn_never_follows_it_directly(client, salon
     assert messages(salon.db, conv)[1][1]["fallback"] is True
 
 
+def test_a_retry_is_never_refused_by_the_limit(client, salon, conv, monkeypatch):
+    # A retry that gets its stored reply calls no model, so it must not count
+    # or be refused: a retry always gets its answer.
+    monkeypatch.setattr(chat, "MESSAGES_PER_CUSTOMER",
+                        Limit("chat-customer", 1, timedelta(minutes=10)))
+    use(FakeModel(says("Hi!")))
+    assert send(client, conv, "hello").status_code == 200
+    for _ in range(3):
+        retry = send(client, conv, "hello")
+        assert retry.status_code == 200 and retry.json()["reply"] == "Hi!"
+    assert send(client, conv, "a new question", key="m-2").status_code == 429
+
+
+def test_a_busy_conversation_doesnt_use_up_the_limit(client, salon, conv, monkeypatch):
+    monkeypatch.setattr(chat, "MESSAGES_PER_CUSTOMER",
+                        Limit("chat-customer", 1, timedelta(minutes=10)))
+    key = chat.lock_key(uuid.UUID(conv))
+    with salon.db.get_bind().engine.connect() as other:          # a turn is running
+        other.execute(text("SELECT pg_advisory_lock(:k)"), {"k": key})
+        for _ in range(3):
+            assert send(client, conv, "hello").status_code == 409
+        other.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
+    use(FakeModel(says("Hi!")))
+    assert send(client, conv, "hello").status_code == 200        # the 409s didn't count
+
+
+def test_messages_over_the_limit_are_a_429_before_the_model(client, salon, conv, monkeypatch):
+    monkeypatch.setattr(chat, "MESSAGES_PER_CUSTOMER",
+                        Limit("chat-customer", 2, timedelta(minutes=10)))
+    use(FakeModel(says("one"), says("two")))      # a third model call would fail the test
+    assert send(client, conv, "m0", key="k0").status_code == 200
+    assert send(client, conv, "m1", key="k1").status_code == 200
+    response = send(client, conv, "m2", key="k2")
+    assert response.status_code == 429
+    assert response.json()["error"]["code"] == "too_many_attempts"
+    assert "Retry-After" in response.headers
+    # A new conversation doesn't get around it: the limit is per customer.
+    other = client.post("/conversations").json()["id"]
+    assert send(client, other, "hi", key="k3").status_code == 429
+
+
 # --- one turn at a time ----------------------------------------------------------------
 
 def test_a_second_tab_gets_a_409_while_a_turn_runs(client, salon, conv):
     # Hold this conversation's lock from another connection, as a running turn would.
-    key = int.from_bytes(uuid.UUID(conv).bytes[:8], "big", signed=True)
+    key = chat.lock_key(uuid.UUID(conv))
     engine = salon.db.get_bind().engine
     with engine.connect() as other:
         other.execute(text("SELECT pg_advisory_lock(:k)"), {"k": key})
@@ -270,7 +312,7 @@ def test_the_lock_is_released_after_a_turn_even_one_that_failed(client, salon, c
     use(FakeModel())
     assert send(client, conv, "hello").status_code == 500
     monkeypatch.undo()
-    key = int.from_bytes(uuid.UUID(conv).bytes[:8], "big", signed=True)
+    key = chat.lock_key(uuid.UUID(conv))
     with salon.db.get_bind().engine.connect() as other:
         free = other.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": key}).scalar_one()
         other.execute(text("SELECT pg_advisory_unlock_all()"))

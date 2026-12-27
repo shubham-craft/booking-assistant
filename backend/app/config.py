@@ -24,6 +24,14 @@ class Settings(BaseSettings):
     # answer 503 and everything else still works (CI needs neither).
     gemini_api_key: str | None = None
     gemini_model: str | None = None       # e.g. the model scratch/chat_demo.py uses
+    # The cleanup job (app/jobs/cleanup.py), in a thread inside the app. 0 = off,
+    # which is the default so tests and one-off scripts never start it; set 60
+    # in .env and on the server.
+    cleanup_every_seconds: float = 0
+    # Which request header holds the caller's real IP, for the rate limits
+    # (deps.client_ip). Unset locally. On Render: True-Client-IP, which
+    # Cloudflare sets and a caller can't (NOT X-Forwarded-For: see client_ip).
+    client_ip_header: str | None = None
 
 
 # The values come from the environment and .env, which Pylance can't see, so it

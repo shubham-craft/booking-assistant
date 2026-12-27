@@ -10,16 +10,19 @@ The rules live in app/auth.py; this file only translates HTTP to and from them.
 
 from datetime import datetime
 
-from fastapi import APIRouter, Cookie, Depends, Response
+from fastapi import APIRouter, Cookie, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
-from app.api.deps import SESSION_COOKIE, current_customer, get_now
+from app.api.deps import (
+    SESSION_COOKIE, check_limit, client_ip, current_customer, get_now, limit,
+)
 from app.api.errors import ApiError
 from app.auth import MAX_PASSWORD, MIN_PASSWORD, EmailTaken, end_session, log_in, sign_up
 from app.config import settings
 from app.db.models import Customer
 from app.db.session import get_db
+from app.ratelimit import LOGIN_PER_EMAIL, LOGIN_PER_IP, SIGNUP_PER_IP, hit
 
 router = APIRouter()
 
@@ -88,8 +91,10 @@ def _set_session_cookie(response: Response, token: str) -> None:
 # --- endpoints ----------------------------------------------------------------
 
 @router.post("/auth/signup", status_code=201)
-def signup(body: SignupIn, response: Response, db: Session = Depends(get_db),
-           now: datetime = Depends(get_now)) -> AccountOut:
+def signup(body: SignupIn, request: Request, response: Response,
+           db: Session = Depends(get_db), now: datetime = Depends(get_now)) -> AccountOut:
+    # Before any hashing, so a flood costs us one small write each, not Argon2.
+    limit(db, SIGNUP_PER_IP, client_ip(request), now)
     try:
         customer, token = sign_up(db, body.name, body.email, body.password, now)
     except EmailTaken:
@@ -101,11 +106,23 @@ def signup(body: SignupIn, response: Response, db: Session = Depends(get_db),
 
 
 @router.post("/auth/login")
-def login(body: LoginIn, response: Response,
+def login(body: LoginIn, request: Request, response: Response,
           session: str | None = Cookie(default=None, alias=SESSION_COOKIE),
           db: Session = Depends(get_db), now: datetime = Depends(get_now)) -> AccountOut:
+    # Both checks come before Argon2, so a guesser over a limit never makes us
+    # hash. Per IP, every attempt counts. Per email, only failed ones do (counted
+    # below), so the owner's own logins never use it up.
+    #
+    # The trade-off, honestly: anyone who knows an email can send 10 wrong
+    # passwords every 15 minutes and keep that account locked out for as long
+    # as they keep doing it. For a salon that's acceptable; the usual next
+    # steps are counting per (email, IP) pair, or a CAPTCHA after a few fails.
+    email = body.email.strip().lower()
+    limit(db, LOGIN_PER_IP, client_ip(request), now)
+    check_limit(db, LOGIN_PER_EMAIL, email, now)
     result = log_in(db, body.email, body.password, now)
     if result is None:
+        hit(db, LOGIN_PER_EMAIL, email, now)      # a failed guess counts
         # One message for a wrong email and a wrong password.
         raise ApiError(401, "invalid_login", "Wrong email or password.")
     customer, token = result
