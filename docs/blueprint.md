@@ -201,7 +201,7 @@ Expired holds must stop blocking the slot. A constraint can't compare against th
 
 The same request can arrive twice: a double click, a phone retrying on a weak signal, or the model repeating a tool call. Every request that creates something carries an `Idempotency-Key` header, a random ID made by the caller. The server saves the key with its result, and a repeat gets the same result back instead of a second hold. It's your Maersk merge-by-key idea, applied to an API.
 
-The exception is `POST /auth/signup` and `POST /auth/login`. Their keys would have no customer to belong to, and a retry is already safe: a repeated sign-up answers 409 `email_taken` and the person logs in; a repeated login only starts another session.
+The exceptions are `POST /auth/signup`, `POST /auth/login` and `POST /conversations`. The auth endpoints' keys would have no customer to belong to, and a retry is already safe: a repeated sign-up answers 409 `email_taken` and the person logs in; a repeated login only starts another session. A repeated `POST /conversations` only makes a second empty conversation, which is never shown.
 
 ### 5. Moving a booking in one step
 
@@ -230,7 +230,9 @@ The booking service speaks REST and JSON. The web page, the assistant's tools an
 | `GET /me/bookings` | Page, assistant | The signed-in customer's upcoming bookings |
 | `PUT /staff/{id}/hours`, `POST /staff/{id}/time-off` | Owner | Set working hours and time off |
 | `GET /schedule?date=` | Owner | One day's bookings |
-| `POST /chat` | Chat page | Send a message; the reply streams back as it's written |
+| `POST /conversations` | Chat page | Start an empty conversation (`201`). No `Idempotency-Key`: a retry only makes a second empty conversation, which is never shown |
+| `POST /conversations/{id}/messages` | Chat page | Send a message and get the assistant's reply (`200`). Needs an `Idempotency-Key`. Returns `reply` and `held_booking`: the customer's live hold in the booking shape below, or `null` |
+| `GET /conversations/{id}/messages` | Chat page | The history (`200`), newest page first via `?before=&limit=` (a keyset cursor). Returns `messages` oldest first, plus `older`: the cursor for the page before, or `null` |
 
 Every endpoint takes the customer's identity from the session, never from the request body. That matters most for the assistant: the model never gets to say whose booking to change. No path, query or body carries a customer id, and `POST /holds` refuses unknown fields, so a `customer_id` in the body is a `400`.
 
@@ -309,6 +311,29 @@ Every error has this shape. React reads `error.code` to decide what to do and sh
 | `404` | No such booking, service or stylist. Someone else's booking gets the same `404` as a missing one, so booking ids can't be probed |
 | `409` | `slot_unavailable` (taken, outside hours, in the past), `active_hold_exists` (the message names the other hold), `hold_expired`, `too_late_to_cancel`, `booking_not_changeable` (for example, cancel on a hold or release on a confirmed booking) |
 | `422` | `idempotency_key_reused`: the same key arrived with a different request |
+
+### The chat endpoints
+
+`POST /conversations/{id}/messages` runs one turn of the agent loop and answers with the whole reply:
+
+```json
+{"conversation_id": "3cd8939a-…", "reply": "Held Tuesday at 10 with Priya. Tap Confirm.", "held_booking": {"id": 103, "status": "held", "hold_seconds_left": 300, "…": "…"}}
+```
+
+`held_booking` is read from the bookings table after the turn, so the page shows the Confirm button exactly when it's set, whichever turn made the hold. A retry with the same key gets the stored reply without calling the model again, with the hold as it is by then. A retry of a message whose turn died part-way finishes that turn.
+
+| Status | When |
+| --- | --- |
+| `400` | `invalid_idempotency_key` (missing, empty or too long), a blank or too-long message, or an extra field such as `customer_id` |
+| `404` | `conversation_not_found`. Someone else's conversation gets the same `404` as a missing one |
+| `409` | `conversation_busy`: a turn is already running in this conversation. Wait and resend with the **same** key |
+| `422` | `idempotency_key_reused`: the same key arrived with a different message |
+| `500` | `turn_failed`: something broke mid-turn. Anything already done, such as a held slot, is kept; a retry with the same key finishes the turn |
+| `503` | `assistant_unavailable`: this server has no model set up. An already-answered retry still gets its reply |
+
+**One turn at a time per conversation.** Two tabs sending at once must not run two turns side by side, because both would read the same history and the replies would interleave. The lock is a Postgres advisory lock: a lock on a number we choose (here, from the conversation's id), not on a row. The endpoint takes it with `pg_try_advisory_lock`, so a second request gets `409` at once instead of waiting.
+
+The lock is held on a database connection of its own, kept for the whole turn. An advisory lock belongs to a connection, not a transaction, and the session hands its connection back to the pool after every commit (a turn commits many times), so a lock taken through the session would stay behind on whichever pooled connection it happened to use. If the process dies, Postgres closes the connection and the lock goes with it, so nothing is ever stuck. The cost is two pooled connections per running turn: about 7 turns at once with SQLAlchemy's default pool (5 plus 10 overflow), plenty for one salon.
 
 FastAPI builds interactive docs at `/docs` straight from your code, so you can try every endpoint in the browser before any page exists.
 
@@ -474,6 +499,8 @@ The pattern: the prompt asks nicely, and the code enforces. Never rely on the pr
 ### Streaming
 
 Instead of waiting for the whole reply, the API can send it piece by piece as it's written. Your server passes the pieces to the browser with Server-Sent Events (SSE): one HTTP response that stays open and delivers small events such as `text`, `tool_started`, `confirm_card` and `done`. The chat feels instant even when a turn takes a few seconds.
+
+For now, `POST /conversations/{id}/messages` returns the whole reply in one JSON response, after the turn finishes. Streaming is a later addition on top of it.
 
 ### Picking a model
 

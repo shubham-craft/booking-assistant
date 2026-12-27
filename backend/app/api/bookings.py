@@ -76,7 +76,7 @@ def _out(b: Booking, service_name: str, stylist_name: str, tz: ZoneInfo,
     )
 
 
-def _out_fresh(db: Session, booking_id: int, business: Business, now: datetime) -> BookingOut:
+def describe_booking(db: Session, booking_id: int, business: Business, now: datetime) -> BookingOut:
     """Read the booking again and describe it. Used after an action commits."""
     b = db.get(Booking, booking_id, populate_existing=True)
     assert b is not None, "a committed booking can't disappear"
@@ -178,7 +178,7 @@ def hold(body: HoldIn,
     # ---- committed. A retry with the same key gets this hold back (201 again),
     # with its status as it is by then, so if reading it below failed, the
     # page's retry still learns the truth.
-    return _out_fresh(db, result.id, business, now)
+    return describe_booking(db, result.id, business, now)
 
 
 # --- actions on one booking ----------------------------------------------------------
@@ -197,7 +197,7 @@ def confirm(booking_id: int,
         confirm_booking(db, customer.id, booking_id, now=now)
     except BookingError as e:
         raise _refused(e, business) from None
-    return _out_fresh(db, booking_id, business, now)
+    return describe_booking(db, booking_id, business, now)
 
 
 @router.post("/bookings/{booking_id}/cancel")
@@ -213,7 +213,7 @@ def cancel(booking_id: int,
         cancel_booking(db, customer.id, booking_id, now=now)
     except BookingError as e:
         raise _refused(e, business) from None
-    return _out_fresh(db, booking_id, business, now)
+    return describe_booking(db, booking_id, business, now)
 
 
 @router.post("/bookings/{booking_id}/release")
@@ -226,4 +226,4 @@ def release(booking_id: int,
         release_hold(db, customer.id, booking_id)
     except BookingError as e:
         raise _refused(e, business) from None
-    return _out_fresh(db, booking_id, business, now)
+    return describe_booking(db, booking_id, business, now)

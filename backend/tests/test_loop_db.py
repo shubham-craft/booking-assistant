@@ -330,7 +330,10 @@ def test_calls_left_without_results_are_finished_with_the_same_ids(salon, monkey
     assert marker_saved_first == [True]
     assert marker_committed == [True]
     roles = [role for role, _ in stored(salon, conversation.id)]
-    assert roles == ["user", "model", "tool", "user", "model"]   # result filled in before the new message
+    # The result is filled in, then a fallback reply closes that old turn, so
+    # the new message never follows the tool results directly.
+    assert roles == ["user", "model", "tool", "model", "user", "model"]
+    assert stored(salon, conversation.id)[3][1]["fallback"] is True
     finished = stored(salon, conversation.id)[2][1]["results"][0]
     assert finished["id"] == "call_lost" and "services" in finished["result"]
     assert result.tools_run == ["list_services"]
@@ -372,7 +375,9 @@ def test_nothing_to_finish_when_the_last_message_is_not_an_open_call(salon, last
     before = len(stored(salon, conversation.id))
     turn(salon, FakeModel(says("ok")), "hello", conversation_id=str(conversation.id))
     roles = [role for role, _ in stored(salon, conversation.id)][before:]
-    assert roles == ["user", "model"]     # no tool message was added
+    assert "tool" not in roles            # no tool message was added
+    # After an unanswered turn (ends in tool or user), a fallback closes it first.
+    assert roles == (["user", "model"] if last.role == "model" else ["model", "user", "model"])
 
 
 def _conversation_ending_with(salon, last: Message) -> Conversation:

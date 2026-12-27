@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     cookie_secure: bool = True
     # How long a login lasts if the customer never logs out.
     session_days: int = 7
+    # The chat assistant. Both come from .env; without them the chat endpoints
+    # answer 503 and everything else still works (CI needs neither).
+    gemini_api_key: str | None = None
+    gemini_model: str | None = None       # e.g. the model scratch/chat_demo.py uses
 
 
 # The values come from the environment and .env, which Pylance can't see, so it

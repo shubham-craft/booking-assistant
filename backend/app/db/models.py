@@ -2,7 +2,9 @@ import uuid
 from datetime import datetime, time
 from typing import Any
 
-from sqlalchemy import CheckConstraint, ForeignKey, Index, SmallInteger, String, func, text
+from sqlalchemy import (
+    CheckConstraint, ForeignKey, Index, SmallInteger, String, UniqueConstraint, func, text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, ExcludeConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -196,6 +198,10 @@ class Message(Base):
         CheckConstraint("role IN ('user', 'model', 'tool')", name="valid_role"),
         # Every read is "this conversation's messages in order".
         Index("ix_messages_conversation_id_id", "conversation_id", "id"),
+        # A retried POST /conversations/{id}/messages finds its first attempt by
+        # this pair. Unique, so two retries can never save the message twice.
+        # NULLs don't clash in Postgres, so model and tool rows (no key) are fine.
+        UniqueConstraint("conversation_id", "idempotency_key", name="one_message_per_key"),
     )
 
     # Ever-increasing, so ORDER BY id is the order messages were written.
@@ -203,6 +209,8 @@ class Message(Base):
     conversation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("conversations.id"))
     role: Mapped[str] = mapped_column(String(10))
     content: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    # Only on 'user' rows sent through the API: the Idempotency-Key header.
+    idempotency_key: Mapped[str | None] = mapped_column(String(200))
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
 
 

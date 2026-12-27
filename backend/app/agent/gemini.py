@@ -62,14 +62,16 @@ def to_gemini_contents(history: list[dict[str, Any]]) -> list[types.Content]:
 
 
 class GeminiClient:
-    """The real ModelClient. Reads GEMINI_API_KEY from the environment."""
+    """The real ModelClient. The key comes from settings (the API) or from the
+    GEMINI_API_KEY environment variable (the demo script)."""
 
     TIMEOUT_MS = 30_000  # a hung call gives up after 30 s; the loop then replies "unavailable"
 
-    def __init__(self, model: str, client: genai.Client | None = None):
+    def __init__(self, model: str, client: genai.Client | None = None,
+                 api_key: str | None = None):
         self.model = model
         self.client = client or genai.Client(
-            http_options=types.HttpOptions(timeout=self.TIMEOUT_MS))
+            api_key=api_key, http_options=types.HttpOptions(timeout=self.TIMEOUT_MS))
 
     def generate(self, system: str, tools: list[ToolSpec],
                  history: list[dict[str, Any]]) -> ModelTurn:

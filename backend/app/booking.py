@@ -212,7 +212,7 @@ class HoldResult:
 MAX_KEY_LENGTH = 200  # matches idempotency_keys.key, String(200)
 
 
-def _check_key(key: str) -> None:
+def check_key(key: str) -> None:
     """Refuse keys the table can't store or that can't be a real client key."""
     if not key:
         raise InvalidIdempotencyKey("it is empty")
@@ -289,7 +289,7 @@ def place_hold(
 
     now = _utc_now(now)
     if idempotency_key is not None:
-        _check_key(idempotency_key)  # before any database work
+        check_key(idempotency_key)  # before any database work
 
     try:
         # --- 1a. Idempotency: has this exact request been answered already? ------

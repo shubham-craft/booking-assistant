@@ -7,7 +7,11 @@ run_turn() is the messenger between the customer, the model and our tools:
      idempotency keys make a repeat safe). This is committed before the
      customer's new message is saved, so a crash during the repair loses that
      message; the customer types it again.
-  3. Save the customer's message.
+  3. Save the customer's message. If the turn before it never got an answer
+     (a crash), first save a fallback reply for that turn, so the model never
+     sees two customer turns in a row. With text=None this step is skipped:
+     the message is already saved, and this call finishes its turn (a retry
+     of a request that died; see app/api/chat.py).
   4. Up to MAX_ROUNDS times:
        ask the model (rules + menu + history);
        save its turn;
@@ -98,10 +102,11 @@ def run_turn(
     client: ModelClient,
     business: Business,
     customer_id: int,
-    text: str,
+    text: str | None,
     conversation_id: str | None = None,
     now: datetime | None = None,
     trace: Trace | None = None,
+    idempotency_key: str | None = None,
 ) -> TurnResult:
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -116,9 +121,14 @@ def run_turn(
     tools_run = _finish_dangling_calls(db, business, customer_id, conversation, now, say)
 
     # Step 3: the customer's message, saved before anything can fail.
-    _save(db, conversation, "user", {"text": text})
-    db.commit()
-    say(f"customer: {text}")
+    if text is not None:
+        if _close_unanswered_turn(db, conversation):
+            say("an earlier message was never answered: saved a fallback reply for it")
+        _save(db, conversation, "user", {"text": text}, idempotency_key=idempotency_key)
+        db.commit()
+        say(f"customer: {text}")
+    else:
+        say("finishing the last customer message's turn")
 
     history = _load_history(db, conversation)
     system = build_system_prompt(business, now)
@@ -185,13 +195,10 @@ def run_turn(
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _get_or_start(db: Session, business: Business, customer_id: int,
-                  conversation_id: str | None) -> Conversation:
-    if conversation_id is None:
-        conversation = Conversation(business_id=business.id, customer_id=customer_id)
-        db.add(conversation)
-        db.flush()
-        return conversation
+def find_conversation(db: Session, business: Business, customer_id: int,
+                      conversation_id: str) -> Conversation:
+    """This customer's conversation at this salon. An id that isn't a UUID,
+    doesn't exist, or belongs to someone else raises the same ConversationNotFound."""
     try:
         key = uuid.UUID(conversation_id)
     except ValueError:
@@ -201,6 +208,45 @@ def _get_or_start(db: Session, business: Business, customer_id: int,
             or conversation.business_id != business.id):
         raise ConversationNotFound(conversation_id)
     return conversation
+
+
+def _get_or_start(db: Session, business: Business, customer_id: int,
+                  conversation_id: str | None) -> Conversation:
+    if conversation_id is None:
+        conversation = Conversation(business_id=business.id, customer_id=customer_id)
+        db.add(conversation)
+        db.flush()
+        return conversation
+    return find_conversation(db, business, customer_id, conversation_id)
+
+
+def _close_unanswered_turn(db: Session, conversation: Conversation) -> bool:
+    """If the last message isn't the model's, the turn before died without a
+    reply (a crash after saving the customer's message, or after tool results).
+    Save a fallback reply for it, so the history alternates: the model is never
+    sent two customer turns in a row, which model APIs may refuse. True if saved."""
+    last = db.scalars(select(Message).where(Message.conversation_id == conversation.id)
+                      .order_by(Message.id.desc()).limit(1)).first()
+    if last is None or last.role == "model":
+        return False
+    _save(db, conversation, "model", {"text": STUCK_REPLY, "tool_calls": [], "raw": None,
+                                      "fallback": True})
+    return True
+
+
+def reply_to(db: Session, message: Message) -> str | None:
+    """The reply the customer saw for this message: the first model message
+    after it with text and no tool calls (a fallback counts), before the next
+    customer message. None if the turn died before replying."""
+    rows = db.scalars(select(Message).where(Message.conversation_id == message.conversation_id,
+                                            Message.id > message.id)
+                      .order_by(Message.id)).all()
+    for row in rows:
+        if row.role == "user":
+            return None
+        if row.role == "model" and not row.content.get("tool_calls") and row.content.get("text"):
+            return row.content["text"]
+    return None
 
 
 def _run_call(db: Session, business: Business, customer_id: int, conv_id: str,
@@ -302,8 +348,9 @@ def _result(call: ToolCall, result: dict[str, Any]) -> dict[str, Any]:
 
 
 def _save(db: Session, conversation: Conversation, role: str,
-          content: dict[str, Any]) -> dict[str, Any]:
-    db.add(Message(conversation_id=conversation.id, role=role, content=content))
+          content: dict[str, Any], idempotency_key: str | None = None) -> dict[str, Any]:
+    db.add(Message(conversation_id=conversation.id, role=role, content=content,
+                   idempotency_key=idempotency_key))
     db.flush()
     return {"role": role, "content": content}
 
